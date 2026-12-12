@@ -72,7 +72,9 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
   const trigger = useRef<HTMLButtonElement | null>(null);
   const scroll = useRef(0);
   const touch = useRef({ x: 0, until: 0 });
-  const pendingStep = useRef(false);
+  // "Next" on the last loaded photo waits for the next page. The wait belongs
+  // to that photo: moving, going back or closing ends it.
+  const pendingStep = useRef<number | null>(null);
   const total = useRef(0);
   const paging = useRef({ next: "", seed: "", busy: false, done: false, controller: null as AbortController | null });
 
@@ -101,7 +103,7 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
       setNotice(data.status.scanning ? "正在整理新照片，完成后刷新即可查看。" : "");
       setLoaded(true);
     } catch (err) {
-      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "暂时连不上相册服务。");
+      if (!controller.signal.aborted) { pendingStep.current = null; setError(err instanceof Error ? err.message : "暂时连不上相册服务。"); }
     } finally { if (state.controller === controller) state.busy = false; }
   }, [album, sharedOnly, onCount, onTitle]);
 
@@ -170,13 +172,19 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
     setPreviewID(photo.id);
   }, []);
   const step = useCallback((delta: number) => {
+    pendingStep.current = null;
     const target = photos[selectedIndex + delta];
     if (target) openPhoto(target, undefined, true);
-    else if (delta > 0 && !paging.current.done) { pendingStep.current = true; loadMore(); }
-  }, [photos, selectedIndex, openPhoto, loadMore]);
+    else if (delta > 0 && activeID !== null && !paging.current.done) { pendingStep.current = activeID; loadMore(); }
+  }, [photos, selectedIndex, activeID, openPhoto, loadMore]);
   useEffect(() => {
-    if (pendingStep.current && photos[selectedIndex + 1]) { pendingStep.current = false; openPhoto(photos[selectedIndex + 1], undefined, true); }
-  }, [photos, selectedIndex, openPhoto]);
+    const from = pendingStep.current;
+    if (from === null) return;
+    const target = photos[selectedIndex + 1];
+    if (from !== activeID) pendingStep.current = null;
+    else if (target) { pendingStep.current = null; openPhoto(target, undefined, true); }
+    else if (paging.current.done) pendingStep.current = null;
+  }, [photos, selectedIndex, activeID, openPhoto]);
   useEffect(() => {
     const sync = () => {
       const id = photoHash();

@@ -55,7 +55,7 @@
 | `frontend/app/layout.tsx` | Next.js 页面外壳、元数据（不含标题）和首屏主题/侧栏偏好脚本，不请求用户数据。 |
 | `frontend/app/page.tsx`、`frontend/app/login/page.tsx` | 首页与登录页静态导出入口；登录页标题「Juen's」，首页标题由 `album-app.tsx` 按当前页面渲染。 |
 | `frontend/components/album-app.tsx` | 标题、导航、网站标题折叠交互、按需加载设置页、上传页、整理页与视图选择；顶部「管理分享」开关（只显示链条图标，只在相册列表与单本相册页，默认收起）；侧栏底部退出登录，其他标签页退出或返回键恢复旧页面时转到登录页。 |
-| `frontend/components/photo-gallery.tsx` | 游标分页、虚拟瀑布流、hash 大图、键盘/触摸切换、焦点和滚动恢复；已分享筛选切换重置分页，停止后移出筛选结果。 |
+| `frontend/components/photo-gallery.tsx` | 游标分页、虚拟瀑布流、hash 大图、键盘/触摸切换（等待下一页只属于发起的照片）、焦点和滚动恢复；已分享筛选切换重置分页，停止后移出筛选结果。 |
 | `frontend/components/albums.tsx` | 文件夹相册封面、数量、「作者 · 模特」、封面左上角分享标记、作者 / 模特多选与分享状态单选筛选（本次访问内保留）、排序工具（名称 / 作者 / 模特 / 添加日期与升降序）、空态与重试。 |
 | `frontend/components/option-select.tsx` | 基于 Base UI Select 的单选下拉，与名字下拉同一套弹层样式；用于相册排序、整理页的填写情况、设置页的寻址方式和上传页的保存位置；项目里不再使用原生下拉。 |
 | `frontend/lib/album-organizer.ts` | 整理相册 deep module：已确认资料 + 未确认意图的最新预览、临时人物身份、页面内统一顺序、明确拒绝、待确认 / 核对 / 原编号重试与保存状态。 |
