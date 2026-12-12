@@ -167,6 +167,12 @@ func handleList(w http.ResponseWriter, r *http.Request, st *store, sc *scanner, 
 	}
 	shared := r.URL.Query().Get("shared") == "1"
 	photos, total, next, err := st.photoPage(seed, album, afterRank, afterID, limit, shared)
+	if err == nil && afterID == 0 {
+		// An opened 大图地址 leads its first page, so the photo shows at once.
+		if first, _ := strconv.ParseInt(r.URL.Query().Get("first"), 10, 64); first > 0 {
+			photos, err = st.leadWith(photos, first, album, shared)
+		}
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "list failed"})
 		return

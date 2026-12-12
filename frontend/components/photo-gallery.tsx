@@ -75,6 +75,9 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
   // "Next" on the last loaded photo waits for the next page. The wait belongs
   // to that photo: moving, going back or closing ends it.
   const pendingStep = useRef<number | null>(null);
+  // The photo of an opened 大图地址 leads the first page; once that page is
+  // in, a photo missing from it is gone, and no further pages are searched.
+  const lead = useRef({ id: photoHash(), checked: false });
   const total = useRef(0);
   const paging = useRef({ next: "", seed: "", busy: false, done: false, controller: null as AbortController | null });
 
@@ -91,11 +94,14 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
       if (state.next) query.set("after", state.next);
       if (album !== null) query.set("album", album);
       if (sharedOnly) query.set("shared", "1");
+      const first = !state.seed && !lead.current.checked ? lead.current.id : null;
+      if (first !== null) query.set("first", String(first));
       const data = await api<PhotoPage>("/api/photos?" + query, { signal: controller.signal });
       if (controller.signal.aborted) return;
       state.seed = data.seed;
       state.next = data.next || "";
       state.done = !state.next;
+      if (first !== null) lead.current.checked = true;
       setPhotos(previous => { const ids = new Set(previous.map(photo => photo.id)); return [...previous, ...data.photos.filter(photo => !ids.has(photo.id))]; });
       onCount(data.total);
       total.current = data.total;
@@ -106,6 +112,17 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
       if (!controller.signal.aborted) { pendingStep.current = null; setError(err instanceof Error ? err.message : "暂时连不上相册服务。"); }
     } finally { if (state.controller === controller) state.busy = false; }
   }, [album, sharedOnly, onCount, onTitle]);
+  // A photo opened later by address and not loaded yet starts the list over
+  // with it in front, instead of reading page after page to find it.
+  const restart = useCallback((id: number) => {
+    paging.current.controller?.abort();
+    paging.current = { next: "", seed: "", busy: false, done: false, controller: null };
+    lead.current = { id, checked: false };
+    pendingStep.current = null;
+    setPhotos([]);
+    setLoaded(false);
+    loadMore();
+  }, [loadMore]);
 
   useEffect(() => { loadMore(); return () => { paging.current.controller?.abort(); paging.current.busy = false; }; }, [loadMore]);
   useEffect(() => {
@@ -148,9 +165,11 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
   useEffect(() => {
     const last = masonry.positions[masonry.positions.length - 1];
     if (last && last.y + viewport.top < viewport.y + viewport.h * 3) loadMore();
-    if (activeID && !selected && loaded && !paging.current.done) loadMore();
-    if (activeID && !selected && loaded && paging.current.done) setNotice("找不到这张照片，它可能已经移走。可以继续浏览其他照片。");
-  }, [masonry, viewport, activeID, selected, loaded, loadMore]);
+    if (activeID && !selected && loaded) {
+      if (lead.current.id === activeID && lead.current.checked) setNotice("找不到这张照片，它可能已经移走。可以继续浏览其他照片。");
+      else restart(activeID);
+    }
+  }, [masonry, viewport, activeID, selected, loaded, loadMore, restart]);
 
   const closePhoto = useCallback(() => {
     if (activeID === null) return;

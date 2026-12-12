@@ -230,6 +230,29 @@ func (s *store) photoPage(seed int64, album string, afterRank uint64, afterID in
 	return photos, len(order), next, nil
 }
 
+// leadWith puts photo id first on a first page when it belongs to the same
+// view (album, shared only); otherwise the page is unchanged and the browser
+// knows the photo is gone. The photo keeps its place in the random order
+// too: a later page repeats it and the browser drops the repeat.
+func (s *store) leadWith(page []photo, id int64, album string, shared bool) ([]photo, error) {
+	found, err := s.photosByIDs([]rankedPhoto{{id: id}}, album, shared)
+	if err != nil {
+		return nil, err
+	}
+	lead, ok := found[id]
+	if !ok {
+		return page, nil
+	}
+	out := make([]photo, 0, len(page)+1)
+	out = append(out, lead)
+	for _, p := range page {
+		if p.ID != id {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
 func (s *store) albumSummaries() ([]albumSummary, error) {
 	return s.cache.albums.get(&s.cache.albumRevision, func(uint64) ([]albumSummary, error) {
 		// The correlated cover lookup uses the album/time index. This statement
