@@ -1,8 +1,8 @@
 # 美人
 
-部署在 netcup 上的图片瀑布流相册，照片放在同机的 RustFS 对象存储里，网址 `https://csb.jgbman.cc`。打开先登录，再看图。点一张图看大图，再点大图回到刚才的位置。
+部署在 netcup 上的图片瀑布流相册，对象存储照片存放在 xhosts 的 RustFS 桶 `jan`，网址 `https://csb.zedy.cc`。打开先登录，再看图。点一张图看大图，再点大图回到刚才的位置。
 
-同一个服务还给其他网站提供公开的随机壁纸接口 `https://csb.jgbman.cc/v1/backgrounds/random`（原 nas-background 的功能，见下文「随机壁纸接口」），也可以把你选定的原图分享成免登录的图片链接（见下文「原图分享」）。
+同一个服务还给其他网站提供公开的随机壁纸接口 `https://csb.zedy.cc/v1/backgrounds/random`（原 nas-background 的功能，见下文「随机壁纸接口」），也可以把你选定的原图分享成免登录的图片链接（见下文「原图分享」）。
 
 ## 启动
 
@@ -17,7 +17,7 @@
 docker compose up -d --build
 ```
 
-容器加入 1Panel 的 `1panel-network`，只把 5001 映射到本机 `127.0.0.1`。在 1Panel「网站」里新建反向代理网站 `csb.jgbman.cc`，代理地址填 `http://127.0.0.1:5001`，再开启 HTTPS。没登录进不了首页，也看不到照片。
+容器加入 1Panel 的 `1panel-network`，把应用端口 5001 和存储事件端口 5002 映射到本机 `127.0.0.1`。在 1Panel「网站」里新建反向代理网站 `csb.zedy.cc`，代理地址填 `http://127.0.0.1:5001`，再开启 HTTPS。没登录进不了首页，也看不到照片。
 
 ### 两步验证（可选）
 
@@ -52,7 +52,7 @@ sh scripts/two-step.sh off
 - 某个存储暂时连不上时，它已有的照片会保留，设置页显示原因，其他存储照常更新。删除存储只会把它的照片移出图库，不会删除存储里的原图。
 - 「大图由浏览器直接从存储读取」：勾选后，看大图时浏览器拿到一个 24 小时有效的签名地址，直接从存储下载原图，不经过本服务。「浏览器访问地址」填浏览器能打开的存储地址；Endpoint 填的是服务器内网地址时必须填写。只浏览时，账号需要列举和读取权限；使用下文 GUI 上传时，同一个账号还需要目标范围的 `s3:PutObject` 权限。签名地址里能看到 Access Key ID，看不到 Secret。
 
-netcup 上的现行设置：Endpoint `http://1Panel-rustfs-dVOR:9000`（容器内网）、Bucket `jan`、现有用户 `bijin-ro`（原有读取策略增加了 `jan/*` 的 `s3:PutObject`，没有更换 Key）、寻址方式「路径」、大图直连开启、浏览器访问地址 `https://s3.jgbman.cc`。
+生产环境使用 xhosts 的 `jan` 桶。Endpoint 和浏览器访问地址均为 `https://uks3.zedy.cc`，区域为 `us-east-1`，启用路径寻址和大图直连。Bijin 账号的权限限于列举 `jan` 和读取、写入其中的对象。
 
 ### 从网页上传
 
@@ -70,14 +70,15 @@ netcup 上的现行设置：Endpoint `http://1Panel-rustfs-dVOR:9000`（容器�
 
 本地目录需要可写挂载，示例 Compose 已使用 `/photos:rw`。S3 上传需要现有账号拥有 `s3:PutObject`；不必更换成全桶的 `readwrite`。内网 Endpoint 对应的「浏览器访问地址」必须可从浏览器访问。
 
-S3 使用当前凭据签发 15 分钟有效的单对象 PUT 地址，浏览器直接上传。桶 CORS 需允许相册网站来源的 GET / HEAD / PUT，并允许 `Content-Type`、`If-None-Match`、`X-Amz-Meta-Bijin-Upload` 请求头，暴露 `ETag`；netcup 的现有 `jan` 桶已配置 `https://csb.jgbman.cc`。Secret 不会传给浏览器。
+S3 使用当前凭据签发 15 分钟有效的单对象 PUT 地址，浏览器直接上传。桶 CORS 需允许相册网站来源的 GET / HEAD / PUT，并允许 `Content-Type`、`If-None-Match`、`X-Amz-Meta-Bijin-Upload` 请求头，暴露 `ETag`；xhosts 的 `jan` 桶已配置 `https://csb.zedy.cc`。Secret 不会传给浏览器。
 
 ### 上传通知（RustFS）
 
-开启后，往桶里上传或删除照片，通常 0–5 秒就进出图库，不用等定时扫描。RustFS 端需要（已在 netcup 配好）：
+开启后，往桶里上传或删除照片，通常 0–5 秒就进出图库，不用等定时扫描。生产通知从 xhosts 发送到 netcup：
 
-1. RustFS 的 compose 环境变量：`RUSTFS_NOTIFY_ENABLE=true`、`RUSTFS_NOTIFY_WEBHOOK_ENABLE_BIJIN=on`、`RUSTFS_NOTIFY_WEBHOOK_ENDPOINT_BIJIN=http://bijin:5002/s3-events`、`RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_BIJIN=<与 EVENTS_TOKEN 相同>`、`RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_BIJIN=/notify/bijin`（挂载 `./notify:/notify`），以及放行容器内网的 `RUSTFS_OUTBOUND_ALLOW_ORIGINS=http://bijin:5002`，然后重启 RustFS。
-2. 给桶绑定事件：`rc bucket event add <别名>/jan arn:rustfs:sqs:us-east-1:bijin:webhook --event "s3:ObjectCreated:*" --event "s3:ObjectRemoved:*"`。
+1. RustFS 的 compose 环境变量：`RUSTFS_NOTIFY_ENABLE=true`、`RUSTFS_NOTIFY_WEBHOOK_ENABLE_BIJIN=on`、`RUSTFS_NOTIFY_WEBHOOK_ENDPOINT_BIJIN=https://csb.zedy.cc/s3-events`、`RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_BIJIN=<与 EVENTS_TOKEN 相同>`、`RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_BIJIN=/notify/bijin`（挂载 `./notify:/notify`），以及放行 `RUSTFS_OUTBOUND_ALLOW_ORIGINS=https://csb.zedy.cc`，然后重启 RustFS。
+2. OpenResty 将 `/s3-events` 转发到本机 5002。来源限制为 xhosts，Bijin 校验 Bearer 令牌。
+3. 给桶绑定事件：`rc bucket event add <别名>/jan arn:rustfs:sqs:us-east-1:bijin:webhook --event "s3:ObjectCreated:*" --event "s3:ObjectRemoved:*"`。
 
 设置页的对象存储卡片会显示「上传通知已开启」和最近收到的时间。通知漏掉时，每 30 分钟的自动核对会补上。
 
@@ -123,7 +124,7 @@ S3 使用当前凭据签发 15 分钟有效的单对象 PUT 地址，浏览器�
 
 ## 原图分享（图床）
 
-登录后打开大图，点击上方「复制分享链接」。复制出的完整图片地址使用相册当前域名，例如 `https://csb.jgbman.cc/i/…jpg`，粘贴到浏览器就能直接看原图，也可作为其他网站的图片地址；持有该链接的人无需登录。
+登录后打开大图，点击上方「复制分享链接」。复制出的完整图片地址使用相册当前域名，例如 `https://csb.zedy.cc/i/…jpg`，粘贴到浏览器就能直接看原图，也可作为其他网站的图片地址；持有该链接的人无需登录。
 
 - 只有主动逐张或按相册批量开启的原图取得分享许可，已有和新上传图片不会自动开启；新图片继续从现有「上传」页添加。
 - 分享返回原文件，支持 JPEG、PNG、WebP 和 GIF，GIF 保留动画。首版只复制图片地址。浏览器不允许写剪贴板时，界面会显示可手动复制的地址。
@@ -158,9 +159,9 @@ S3 使用当前凭据签发 15 分钟有效的单对象 PUT 地址，浏览器�
 
 | 用途 | 地址 |
 |---|---|
-| 横屏 | `https://csb.jgbman.cc/v1/backgrounds/random?orientation=landscape` |
-| 竖屏 | `https://csb.jgbman.cc/v1/backgrounds/random?orientation=portrait` |
-| 不限 | `https://csb.jgbman.cc/v1/backgrounds/random` |
+| 横屏 | `https://csb.zedy.cc/v1/backgrounds/random?orientation=landscape` |
+| 竖屏 | `https://csb.zedy.cc/v1/backgrounds/random?orientation=portrait` |
+| 不限 | `https://csb.zedy.cc/v1/backgrounds/random` |
 
 在网页样式里写 `background-image: url(地址)`，或者 `<img src="地址">` 即可。设置页的「随机壁纸」卡片显示已生成数量，并能一键复制这些地址。
 

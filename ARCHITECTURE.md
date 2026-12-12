@@ -1,6 +1,6 @@
 # 架构
 
-个人图片瀑布流相册，部署在 netcup VPS（AMD EPYC 9645 8 核、15 GB 内存、1Panel）上，照片放在同机的 RustFS 对象存储里。单用户、单机、单容器、单进程。打开页面先登录。
+个人图片瀑布流相册，部署在 netcup VPS（AMD EPYC 9645 8 核、15 GB 内存、1Panel）上，对象存储照片存放在 xhosts 的 RustFS 桶 `jan`。单用户、单机、单容器、单进程。打开页面先登录。
 
 同一进程还提供公开的随机壁纸接口（2026-10-05 并入原 nas-background）：相册照片（GIF 除外）各生成屏幕尺寸的 WebP，供其他网站当背景。用户主动开启的原图分享提供独立公开地址；普通原图入口和相册其余部分仍要登录。
 
@@ -17,38 +17,32 @@
 - 壁纸编码：`github.com/gen2brain/webp`，libwebp 经 wasm2go 转成的纯 Go 代码，不需要 CGO；构建和测试固定加 `-tags nodynamic`，运行时不加载系统 libwebp。质量 80、method 4，与原 nas-background 的 Sharp 设置一致。
 - 构建：Docker 的 Node.js 24.22.1 构建阶段执行 `npm ci` 和静态导出（锁文件指向官方 npm 源），Go 1.27.3 构建阶段内嵌导出的 `web/`。前端源码与锁文件放在 `frontend/`，生成资源不提交 Git。
 - 静态资源：构建时同时生成 JavaScript / CSS 的 gzip 文件；Go 按浏览器的 `Accept-Encoding` 提供，保留原文件作为回退，并设置 `Vary` 与一年不可变缓存。压缩计算只发生在构建阶段。
-- 运行：一个 Docker Compose 文件、一个容器、一个进程。容器加入 1Panel 的 `1panel-network`，与 RustFS 走容器内网；`5001` 只映射到宿主机 `127.0.0.1`，由用户在 1Panel 网站中配置的 OpenResty 反代以 `https://csb.jgbman.cc` 提供；`5002` 是上传通知端口，只在容器网内可达，不映射。容器限 6 核、4 GB。
+- 运行：一个 Docker Compose 文件、一个容器、一个进程。容器加入 1Panel 的 `1panel-network`。OpenResty 使用宿主机回环地址的 `5001` 提供 `https://csb.zedy.cc`，使用回环地址的 `5002` 接收经转发的存储通知。容器限 6 核、4 GB。
 - 识别服务：Claude 用官方 Go SDK `github.com/anthropics/anthropic-sdk-go` 调 Messages API；OpenAI / Gemini / Grok / 其他兼容服务共用标准库手写的 OpenAI 格式请求。配置在设置页，存 SQLite。
 - 图片来源：始终读取容器内 `/photos`（可写挂载，由 `.env` 的 `PHOTOS_DIR` 决定）；另可在网页「设置」中添加任意个兼容 Amazon S3 接口的对象存储，配置保存在 SQLite。所有来源聚合到同一索引和图片接口，浏览器拿到照片 id；开启「大图直连」的存储，原图改由浏览器凭短期预签名地址直接读取。
 
 ## 部署与流量
 
 ```
-浏览器 ─HTTPS─► OpenResty（csb.jgbman.cc）─► bijin :5001（127.0.0.1）
-                                              │
-                                              ├─ 列举 / 读原图生成缩略图：http://1Panel-rustfs-dVOR:9000（容器内网，现有账号）
-                                              ├─ /thumb/{id}：读 /data/thumbs
-                                              └─ /original/{id}：校验登录 → 302 预签名 https://s3.jgbman.cc/...
-浏览器 ─HTTPS（预签名）─► OpenResty（s3.jgbman.cc）─► RustFS ─（已转存对象）─► uks3.jgbman.cc（xHosts，英国）
-RustFS ─webhook http://bijin:5002/s3-events（容器内网，Bearer 令牌）─► bijin：后台同步这一个对象
-bijin ─HTTPS（仅点「识别」/「测试」时）─► 识别服务（api.anthropic.com / api.openai.com / generativelanguage.googleapis.com / api.x.ai / 自定义地址）
-其他网站 ─HTTPS（<img> / CSS，无 Cookie）─► OpenResty（csb.jgbman.cc）─► bijin :5001
-                                              ├─ /v1/backgrounds/random：随机选一张 → 302
-                                              └─ /media/sha256/…webp：读 /data/wallpapers（公开，不可变缓存）
+浏览器 ─HTTPS─► OpenResty（csb.zedy.cc）─► Bijin :5001（127.0.0.1）
+Bijin ─HTTPS─► xhosts RustFS（uks3.zedy.cc/jan）：列举、读取原图、处理图片
+浏览器 ─HTTPS（预签名 GET / PUT）─► xhosts RustFS（uks3.zedy.cc/jan）
+xhosts RustFS ─HTTPS webhook─► csb.zedy.cc/s3-events ─► Bijin :5002（127.0.0.1）
+Bijin ─HTTPS（仅「识别」与「测试」）─► 识别服务
+其他网站 ─HTTPS─► csb.zedy.cc/v1/backgrounds/random ─302─► /media/sha256/…webp
 ```
 
-- RustFS 的桶 `jan` 有生命周期规则：对象上传 1 天后转存到分层 `UK`（xHosts）。新图在转存前就生成了缩略图；已转存的原图被读取时由 RustFS 从英国取回，这一跳是存储策略决定的，应用绕不开。
-- RustFS 上传通知目标 `bijin`：`RUSTFS_NOTIFY_WEBHOOK_*_BIJIN` 环境变量（端点、令牌、持久队列目录 `/notify/bijin`）和 `RUSTFS_OUTBOUND_ALLOW_ORIGINS=http://bijin:5002`（RustFS 默认拦截发往容器内网的 webhook）；桶 `jan` 订阅 `s3:ObjectCreated:*`、`s3:ObjectRemoved:*`，不按后缀过滤（过滤区分大小写，由 bijin 判断扩展名）。
-- 实测 RustFS 1.0 的投递：失败每约 5 秒重试，持久队列保证 bijin 停机期间的通知在恢复后补发；无应答约 30 秒超时，且超时期间后续通知被挡住，因此 bijin 收到即回 200。
-- 预签名沿用现有用户 `bijin-ro`：保留列举和读取 `jan` 的策略，增加 `jan/*` 的 `s3:PutObject`；不创建新桶、账户或凭据。链接里可见 Access Key ID、桶名和路径，Secret 留在服务器。桶 CORS 仅允许相册生产域名所需的上传方法与请求头。
-- `csb.jgbman.cc` 的反代由用户在 1Panel「网站」中配置：反向代理到 `http://127.0.0.1:5001` 并开启 HTTPS（可用 `*.jgbman.cc` 通配证书）。项目不再写 OpenResty 配置。
+- 生产 `jan` 桶在 xhosts 上直接保存完整对象。Bijin 设置中的服务端和浏览器地址均为 `https://uks3.zedy.cc`。路径寻址使用同一个受桶范围约束的账号。
+- Webhook 的持久队列在 xhosts 的 `/notify/bijin`。`jan` 订阅创建和删除事件，OpenResty 只允许 xhosts 源 IP 访问通知路由，Bijin 再校验 Bearer 令牌。收到事件即应答，索引在后台更新。
+- 浏览器上传使用 15 分钟有效的预签名 PUT。CORS 放行生产相册来源的 GET、HEAD、PUT 和上传所需请求头。应用验证上传完成后，继续生成缩略图和壁纸。
+- 已发布的原图分享从 Bijin 验证内容后返回。照片索引、分享记录、缩略图和壁纸仍由 netcup 上的 Bijin 管理。
 
 ## 目录与进程
 
 ```
 bijin 进程
  ├─ :5001 页面与接口（登录门禁）
- ├─ :5002 上传通知（仅容器网，Bearer 令牌）
+ ├─ :5002 上传通知（本机回环反代，Bearer 令牌）
  ├─ 图片源集合（逐个扫描，互不拖累）
  │  ├─ 本地 /photos（可上传，扫描递归）
  │  └─ 设置页添加的 S3 存储 1..n（可上传，bucket/prefix）

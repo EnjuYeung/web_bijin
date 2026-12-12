@@ -1,5 +1,5 @@
-# netcup + 1Panel 部署：与 RustFS 同在 1panel-network，服务端在容器内网读原图；
-# 5002 只在容器网内接收 RustFS 的上传通知，不映射到宿主机。
+# netcup + 1Panel 部署：从 xhosts RustFS 读取原图。
+# OpenResty 将 xhosts 的上传通知转发到本机回环地址的 5002 端口。
 services:
   bijin:
     build: .
@@ -11,6 +11,7 @@ services:
     ports:
       # 只给本机 OpenResty 反代
       - "127.0.0.1:${HOST_PORT:-5001}:5001"
+      - "127.0.0.1:5002:5002"
     volumes:
       - "${PHOTOS_DIR:-./photos}:/photos:rw"
       - "${DATA_DIR:-./data}:/data"
