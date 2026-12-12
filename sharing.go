@@ -172,12 +172,11 @@ func (a *shareAPI) create(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	snapshot, err := a.snapshot(r.Context(), p)
 	if err != nil {
+		// Only the permit this request was about may end here. Looking up the
+		// photo's permit afresh could find one opened after a same-name swap.
 		if shareSourceChanged(err) {
-			sh, _ := a.store.shareForPhoto(p.ID)
-			if sh.Token != "" {
-				if retireErr := a.store.retireShare(sh.Token); retireErr != nil {
-					err = retireErr
-				}
+			if retireErr := a.store.retireStaleShare(p, *body.Generation); retireErr != nil {
+				err = retireErr
 			}
 		}
 		a.failure(w, r, p.ID, err)

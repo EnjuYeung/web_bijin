@@ -90,6 +90,23 @@ func (s *store) retireShare(token string) error {
 	return err
 }
 
+// retireStaleShare ends the permit a failed request saw: the one for the
+// version it read, at the generation it sent or the copy an equal request
+// converged to. A permit opened after a later swap has a newer version and
+// generation, so it stays.
+func (s *store) retireStaleShare(p photo, expected int64) error {
+	res, err := s.db.Exec(retireShares+"photo_id = ? AND source_key = ? AND source_version = ? AND generation IN (?, ?) AND token IS NOT NULL",
+		p.ID, p.sourceKey(), p.SourceVersion, expected, expected+1)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if n > 0 {
+		s.cache.shareRevision.Add(1)
+	}
+	return err
+}
+
 func (s *store) saveShare(p photo, expected int64, fresh photoShare) (photoShare, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
