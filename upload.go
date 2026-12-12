@@ -504,7 +504,8 @@ func (a *uploadAPI) start(t *uploadTask) {
 		if errors.Is(err, context.DeadlineExceeded) {
 			err = errors.New("读取或处理这张图片超时，可以重试")
 		}
-		if err == nil && (!result.AlbumUsable || !result.WallpapersReady) {
+		// Wallpapers put off while other photos were busy follow shortly.
+		if err == nil && (!result.AlbumUsable || !(result.WallpapersReady || result.WallpapersQueued)) {
 			switch {
 			case result.Invalid:
 				err = fmt.Errorf("图片无法完整解码，未进入图库；请检查原文件")

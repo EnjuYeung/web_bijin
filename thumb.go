@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/disintegration/imaging"
-	"golang.org/x/sync/semaphore"
 )
 
 type thumbCache struct {
@@ -23,16 +22,28 @@ type thumbCache struct {
 	source  imageOpener
 	edge    int
 	// Separate limits bound spooled files and in-memory generation. Scanning,
-	// storage events and missing-thumbnail requests share both limits.
-	spool      *semaphore.Weighted
-	generation *semaphore.Weighted
+	// storage events and missing-thumbnail requests share both limits;
+	// wallpapers put off take a generation slot only when they are idle.
+	spool      *slotLimit
+	generation *slotLimit
 	workers    int
 }
 
 func newThumbCache(dir, wallDir string, source imageOpener, workers int) *thumbCache {
 	workers = max(1, workers)
+	spool, generation := newSlotLimits(workers)
 	return &thumbCache{dir: dir, wallDir: wallDir, source: source, edge: 720,
-		spool: semaphore.NewWeighted(int64(workers)), generation: semaphore.NewWeighted(int64(workers)), workers: workers}
+		spool: spool, generation: generation, workers: workers}
+}
+
+// clearSpool removes originals an earlier run left behind: interrupted reads
+// and those kept for wallpapers put off. Call it before any processing; the
+// startup scan makes the wallpapers still missing.
+func (t *thumbCache) clearSpool() {
+	files, _ := filepath.Glob(filepath.Join(t.dir, ".source-*"))
+	for _, f := range files {
+		_ = os.Remove(f)
+	}
 }
 
 const imageReadTimeout = 45 * time.Second
@@ -128,15 +139,9 @@ func (t *thumbCache) readVersion(ctx context.Context, object sourceObject) (file
 func (t *thumbCache) decodeVersion(ctx context.Context, f *os.File) (decoded, error) {
 	ctx, cancel := context.WithTimeout(ctx, imageReadTimeout)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
-		return decoded{}, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return decoded{}, err
-	}
-	img, err := imaging.Decode(f, imaging.AutoOrientation(true))
+	img, err := t.decodeImage(ctx, f)
 	if err != nil {
-		return decoded{}, classifyDecodeError(err)
+		return decoded{}, err
 	}
 	w, h := img.Bounds().Dx(), img.Bounds().Dy()
 	thumb := img
@@ -153,6 +158,22 @@ func (t *thumbCache) decodeVersion(ctx context.Context, f *os.File) (decoded, er
 	}
 	return decoded{img: img, thumb: buf.Bytes(), w: w, h: h}, nil
 }
+
+// decodeImage decodes a whole spooled original and turns it upright.
+func (t *thumbCache) decodeImage(ctx context.Context, f *os.File) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	img, err := imaging.Decode(f, imaging.AutoOrientation(true))
+	if err != nil {
+		return nil, classifyDecodeError(err)
+	}
+	return img, nil
+}
+
 func classifyDecodeError(err error) error {
 	var ioErr *os.PathError
 	if errors.As(err, &ioErr) {

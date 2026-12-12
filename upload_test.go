@@ -52,6 +52,7 @@ func newUploadTestApp(t *testing.T, fake *fakeS3) *uploadTestApp {
 	gate := newAuthGate("upload-test", "fixture-password", nil, bytes.Repeat([]byte{4}, 32))
 	server := httptest.NewServer(newRouter(st, sc, thumbs, sources, cfg.TZ, gate))
 	t.Cleanup(func() { server.Close(); st.Close() })
+	t.Cleanup(sc.photos.later.Wait) // runs first: wallpapers put off finish
 	return &uploadTestApp{server, st, sc, cfg, &http.Cookie{Name: sessionCookie, Value: gate.sign(time.Now().Add(time.Hour).Unix())}}
 }
 

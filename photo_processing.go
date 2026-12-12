@@ -16,14 +16,30 @@ type photoResult struct {
 	Version         string
 	AlbumUsable     bool
 	WallpapersReady bool
-	Invalid         bool
-	InvalidReason   string
-	Missing         bool
-	Retryable       bool
-	Err             error
+	// WallpapersQueued: the photo is in the album and a background job makes
+	// its wallpapers from the original already read (wallpaper_later.go).
+	WallpapersQueued bool
+	Invalid          bool
+	InvalidReason    string
+	Missing          bool
+	Retryable        bool
+	Err              error
 }
 
 var errSourceChanged = errors.New("photo source changed during processing")
+
+// wallpaperWork says what a pass does about the photo's wallpapers.
+type wallpaperWork int
+
+const (
+	// noWallpapers: missing-thumbnail requests leave them to scans and events.
+	noWallpapers wallpaperWork = iota
+	// wallpapersNow: scans and recovery make them in the same pass.
+	wallpapersNow
+	// wallpapersSoon: notifications and uploads put them off while other
+	// photos are busy, so new photos reach the album first.
+	wallpapersSoon
+)
 
 // photoProcessor owns all per-photo sequencing. Callers schedule work, but
 // never acquire its locks or inspect files to decide whether processing finished.
@@ -35,6 +51,12 @@ type photoProcessor struct {
 	workers   int
 	mu        sync.Mutex
 	keys      map[string]*photoLock
+	// Wallpapers put off (wallpaper_later.go): jobs per photo version, and the
+	// bytes of the originals kept for them.
+	queued     map[queuedPhoto]int
+	laterBytes int64
+	laterLimit int64
+	later      sync.WaitGroup
 }
 
 type photoLock struct {
@@ -44,7 +66,7 @@ type photoLock struct {
 
 func newPhotoProcessor(st *store, thumbs *thumbCache, sources *sourceSet, maxPixels int64) *photoProcessor {
 	return &photoProcessor{store: st, thumbs: thumbs, sources: sources, maxPixels: maxPixels,
-		workers: thumbs.workers, keys: make(map[string]*photoLock)}
+		workers: thumbs.workers, keys: make(map[string]*photoLock), queued: make(map[queuedPhoto]int), laterLimit: laterBacklog}
 }
 
 func (p *photoProcessor) lock(ctx context.Context, key string) (func(), error) {
@@ -93,7 +115,7 @@ func (p *photoProcessor) ApplyListed(ctx context.Context, object sourceObject) p
 		return processingFailure(object.Version, err)
 	}
 	defer unlock()
-	return p.process(ctx, object, true, false)
+	return p.process(ctx, object, wallpapersNow, false)
 }
 
 // SyncKey resolves the current source state inside the photo lock, including
@@ -106,10 +128,10 @@ func (p *photoProcessor) SyncKey(ctx context.Context, key string) photoResult {
 		return processingFailure("", err)
 	}
 	defer unlock()
-	return p.sync(ctx, key, true)
+	return p.sync(ctx, key, wallpapersSoon)
 }
 
-func (p *photoProcessor) sync(ctx context.Context, key string, wallpapers bool) photoResult {
+func (p *photoProcessor) sync(ctx context.Context, key string, work wallpaperWork) photoResult {
 	object, err := p.stat(ctx, key)
 	if isNotFound(err) {
 		existing, ok, lookupErr := p.store.getBySourceKey(key)
@@ -127,7 +149,7 @@ func (p *photoProcessor) sync(ctx context.Context, key string, wallpapers bool) 
 	if err != nil {
 		return processingFailure("", err)
 	}
-	return p.process(ctx, object, wallpapers, false)
+	return p.process(ctx, object, work, false)
 }
 
 // stat reads a source's current version; a traced event counts the time.
@@ -149,7 +171,7 @@ func (p *photoProcessor) validate(ctx context.Context, object sourceObject) erro
 
 // process holds the photo lock. Thumbnail-only requests follow the same
 // validation and publication rules but leave wallpaper work to scans/events.
-func (p *photoProcessor) process(ctx context.Context, object sourceObject, wallpapers bool, retryInvalid bool) photoResult {
+func (p *photoProcessor) process(ctx context.Context, object sourceObject, work wallpaperWork, retryInvalid bool) photoResult {
 	result := photoResult{Version: object.Version}
 	fail := func(err error) photoResult {
 		result.Err, result.Retryable = err, true
@@ -172,7 +194,8 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, wallp
 		if err != nil {
 			return fail(err)
 		}
-		if !wallpapers || result.WallpapersReady {
+		result.WallpapersQueued = !result.WallpapersReady && p.isQueued(existing)
+		if work == noWallpapers || result.WallpapersReady || result.WallpapersQueued {
 			return result
 		}
 	}
@@ -189,10 +212,16 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, wallp
 	if err != nil {
 		return fail(err)
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
+	kept := false // the original went to a job making the wallpapers later
+	defer func() {
+		if !kept {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}()
 
 	var d decoded
+	slots := int64(1)
 	info, format, headerErr := image.DecodeConfig(f)
 	processErr := headerErr
 	if headerErr != nil {
@@ -202,7 +231,6 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, wallp
 		if budgetErr != nil {
 			processErr = &invalidImageError{budgetErr}
 		} else {
-			slots := int64(1)
 			if exclusive {
 				slots = int64(p.workers)
 			}
@@ -281,13 +309,19 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, wallp
 	if err != nil {
 		return fail(err)
 	}
-	if wallpapers && !result.WallpapersReady {
-		if err := p.saveWallpapers(ctx, target, d.img); err != nil {
-			return fail(err)
-		}
-		traceOf(ctx).wallpapersSaved()
-		result.WallpapersReady = true
+	if work == noWallpapers || result.WallpapersReady {
+		return result
 	}
+	if work == wallpapersSoon && !cached && p.putOff(ctx, target, f, slots) {
+		kept = true
+		result.WallpapersQueued = true
+		return result
+	}
+	if err := p.saveWallpapers(ctx, target, d.img); err != nil {
+		return fail(err)
+	}
+	traceOf(ctx).wallpapersSaved()
+	result.WallpapersReady = true
 	return result
 }
 
@@ -331,7 +365,7 @@ func (p *photoProcessor) Thumbnail(ctx context.Context, id int64, ifNoneMatch st
 	if b, err := os.ReadFile(p.thumbs.path(current)); err == nil {
 		return photoThumbnail{Photo: current, Bytes: b}, nil
 	}
-	result := p.sync(ctx, current.sourceKey(), false)
+	result := p.sync(ctx, current.sourceKey(), noWallpapers)
 	if result.Err != nil {
 		return photoThumbnail{}, result.Err
 	}

@@ -45,6 +45,7 @@ func main() {
 	}
 	sources.useStorages(storages)
 	thumbs := newThumbCache(cfg.ThumbDir(), cfg.WallDir(), sources, cfg.ThumbWorkers)
+	thumbs.clearSpool()
 	scanner := newScanner(cfg, st, thumbs, sources)
 
 	key, err := loadSessionKey(cfg.DataDir)

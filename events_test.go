@@ -36,7 +36,10 @@ func s3Harness(t *testing.T, workers int, edit func(*s3Config)) (*fakeS3, *store
 	set := newSourceSet(newMemSource(map[string][]byte{}))
 	set.useStorages([]s3Config{cfg})
 	th := newThumbCache(filepath.Join(t.TempDir(), "thumbs"), filepath.Join(t.TempDir(), "wallpapers"), set, workers)
-	return f, st, th, newScanner(config{MaxPixels: 64_000_000}, st, th, set)
+	sc := newScanner(config{MaxPixels: 64_000_000}, st, th, set)
+	// Wallpapers put off finish before the store closes and the directories go.
+	t.Cleanup(sc.photos.later.Wait)
+	return f, st, th, sc
 }
 
 func testHub(t *testing.T, sc *scanner) *eventHub {

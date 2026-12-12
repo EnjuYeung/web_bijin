@@ -74,7 +74,7 @@ S3 使用当前凭据签发 15 分钟有效的单对象 PUT 地址，浏览器�
 
 ### 上传通知（RustFS）
 
-开启后，往桶里上传或删除单张照片，通常 0–5 秒就进出图库，不用等定时扫描。一次上传很多张时要排队，24 张一批最后一张约 46 秒才进图库。生产通知从 xhosts 发送到免费云：
+开启后，往桶里上传或删除单张照片，通常 0–5 秒就进出图库，不用等定时扫描。一次上传很多张时要排队，24 张一批最后一张约 11 秒进图库，壁纸随后在后台补完（约 52 秒）。生产通知从 xhosts 发送到免费云：
 
 1. RustFS 的 compose 环境变量：`RUSTFS_NOTIFY_ENABLE=true`、`RUSTFS_NOTIFY_WEBHOOK_ENABLE_BIJIN=on`、`RUSTFS_NOTIFY_WEBHOOK_ENDPOINT_BIJIN=https://csb.zedy.cc/s3-events`、`RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_BIJIN=<与 EVENTS_TOKEN 相同>`、`RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_BIJIN=/notify/bijin`（挂载 `./notify:/notify`），以及放行 `RUSTFS_OUTBOUND_ALLOW_ORIGINS=https://csb.zedy.cc`，然后重启 RustFS。
 2. OpenResty 将 `/s3-events` 转发到本机 5002。来源限制为 xhosts，Bijin 校验 Bearer 令牌。
@@ -208,7 +208,7 @@ docker compose restart
 docker compose logs -f
 ```
 
-上传通知每处理一次记一行 `storage event`：`album_ms` 是从收到通知到照片出现在相册，`wallpaper_ms` 到壁纸生成完，`wait_ms` 是排队等处理名额的时间。各字段含义见 `ARCHITECTURE.md`「扫描、通知与缩略图」。
+上传通知每处理一次记一行 `storage event`：`album_ms` 是从收到通知到照片出现在相册，`wallpaper_ms` 到壁纸生成完，`wait_ms` 是排队等处理名额的时间。批量上传时壁纸可能稍后补，这一行带 `wallpapers=later`，补完再记一行 `wallpapers later`，其中的 `wallpaper_ms` 同样从收到通知算起。各字段含义见 `ARCHITECTURE.md`「扫描、通知与缩略图」。
 
 ## 停止
 

@@ -57,6 +57,9 @@ func TestStorageEventLogsWhereTimeWent(t *testing.T) {
 
 	const read = 60 * time.Millisecond
 	f, _, _, sc := s3Harness(t, 1, nil) // one slot: the second photo has to wait
+	// Wallpapers in the same pass here; wallpaper_later_test.go covers the
+	// ones put off while other photos wait.
+	sc.photos.laterLimit = 0
 	f.delay = read
 	h := testHub(t, sc)
 	f.put("a.jpg", fixtureJPEG(color.RGBA{10, 20, 30, 255}))

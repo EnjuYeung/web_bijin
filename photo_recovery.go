@@ -35,7 +35,7 @@ func (p *photoProcessor) retryRejected(ctx context.Context, entry photoRecoveryE
 	if err != nil {
 		return processingFailure(entry.Version, err), true
 	}
-	return p.process(ctx, object, true, true), true
+	return p.process(ctx, object, wallpapersNow, true), true
 }
 
 func (p *photoProcessor) recoverRejected(ctx context.Context, manifest string) {

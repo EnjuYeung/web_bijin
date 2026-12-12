@@ -14,6 +14,7 @@ type syncTrace struct {
 	mu      sync.Mutex
 	noticed time.Time // the notification this pass serves
 	start   time.Time // this attempt
+	source  string    // the storage, for wallpapers made later
 	// wait is spent queueing for the photo's lock and for the spool and
 	// generation slots, which scans and other events share.
 	wait time.Duration

@@ -148,10 +148,13 @@ func (h *eventHub) schedule(t eventTarget) {
 // Each attempt logs where its time went, see syncTrace.
 func (h *eventHub) sync(t eventTarget, noticed time.Time) {
 	for attempt := 1; ; attempt++ {
-		trace := &syncTrace{noticed: noticed, start: time.Now()}
+		trace := &syncTrace{noticed: noticed, start: time.Now(), source: t.source}
 		result := h.scanner.photos.SyncKey(withSyncTrace(h.ctx, trace), t.key)
 		err := result.Err
 		line := append([]any{"source", t.source, "path", t.rel}, trace.attrs()...)
+		if result.WallpapersQueued {
+			line = append(line, "wallpapers", "later")
+		}
 		switch {
 		case err == nil:
 			slog.Info("storage event", line...)

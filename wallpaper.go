@@ -131,26 +131,37 @@ func (p *photoProcessor) wallpapersReady(target photo) (bool, error) {
 }
 
 // saveWallpapers encodes the wallpapers of a committed photo version from its
-// decoded image and replaces the photo's rows; files of earlier versions go
-// afterwards. Caller holds the photo's key lock and a generation slot.
+// decoded image and saves them. Caller holds the photo's key lock and a
+// generation slot.
 func (p *photoProcessor) saveWallpapers(ctx context.Context, target photo, img image.Image) error {
 	if !wantsWallpaper(target.RelPath) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, imageReadTimeout)
 	defer cancel()
-	dir := p.thumbs.wallDir
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	made, err := encodeWallpapers(ctx, img)
+	if err != nil {
 		return err
 	}
+	return p.commitWallpapers(ctx, target, made)
+}
+
+// madeWallpaper is one encoded profile, not saved yet.
+type madeWallpaper struct {
+	profile, orientation, color string
+	w, h                        int
+	webp                        []byte
+}
+
+// encodeWallpapers makes the profiles the image's shape needs.
+func encodeWallpapers(ctx context.Context, img image.Image) ([]madeWallpaper, error) {
 	w, h := img.Bounds().Dx(), img.Bounds().Dy()
 	orientation := wallOrientation(w, h)
-	var rows []wallpaper
-	keep := map[string]bool{}
+	var made []madeWallpaper
 	color := ""
 	for _, prof := range wallProfilesFor(w, h) {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		ww, wh := fitInside(w, h, prof.W, prof.H)
 		out := img
@@ -159,24 +170,40 @@ func (p *photoProcessor) saveWallpapers(ctx context.Context, target photo, img i
 		}
 		var buf bytes.Buffer
 		if err := webp.Encode(&buf, out, wallOptions); err != nil {
-			return fmt.Errorf("encode wallpaper: %w", err)
+			return nil, fmt.Errorf("encode wallpaper: %w", err)
 		}
 		if color == "" {
 			px := imaging.Resize(out, 1, 1, imaging.Box).Pix
 			color = fmt.Sprintf("#%02x%02x%02x", px[0], px[1], px[2])
 		}
-		file := wallFile(target, prof.Name)
-		if err := writeFileAtomic(filepath.Join(dir, file), buf.Bytes()); err != nil {
-			return err
-		}
-		keep[file] = true
-		sum := sha256.Sum256(buf.Bytes())
-		rows = append(rows, wallpaper{PhotoID: target.ID, Profile: prof.Name, SourceVersion: target.SourceVersion, Orientation: orientation,
-			Width: ww, Height: wh, Bytes: int64(buf.Len()), SHA256: hex.EncodeToString(sum[:]), Color: color, File: file})
+		made = append(made, madeWallpaper{profile: prof.Name, orientation: orientation, color: color, w: ww, h: wh, webp: buf.Bytes()})
 	}
 	// Encoding cannot be interrupted, so a late finish is caught here.
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return made, nil
+}
+
+// commitWallpapers writes the files, checks the source still has the photo's
+// version and replaces the photo's rows; files of earlier versions go
+// afterwards. Caller holds the photo's key lock.
+func (p *photoProcessor) commitWallpapers(ctx context.Context, target photo, made []madeWallpaper) error {
+	dir := p.thumbs.wallDir
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	var rows []wallpaper
+	keep := map[string]bool{}
+	for _, m := range made {
+		file := wallFile(target, m.profile)
+		if err := writeFileAtomic(filepath.Join(dir, file), m.webp); err != nil {
+			return err
+		}
+		keep[file] = true
+		sum := sha256.Sum256(m.webp)
+		rows = append(rows, wallpaper{PhotoID: target.ID, Profile: m.profile, SourceVersion: target.SourceVersion, Orientation: m.orientation,
+			Width: m.w, Height: m.h, Bytes: int64(len(m.webp)), SHA256: hex.EncodeToString(sum[:]), Color: m.color, File: file})
 	}
 	if err := p.validate(ctx, sourceObject{Key: target.sourceKey(), Version: target.SourceVersion}); err != nil {
 		return err
