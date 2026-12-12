@@ -140,7 +140,7 @@
 | 文件 | 作用 |
 |---|---|
 | `Dockerfile` | Node 静态导出 → Go 内嵌编译 → 精简 Alpine 单进程运行镜像。 |
-| `docker-compose.example.yaml` | Docker Compose 部署示例（netcup + 1Panel）：`1panel-network`、只绑定本机的端口、目录挂载、环境变量、资源上限和健康检查。 |
+| `docker-compose.example.yaml` | Docker Compose 部署示例（免费云 + 1Panel）：`1panel-network`、只绑定本机的端口、目录挂载、环境变量、资源上限和健康检查。 |
 | `.env.example` | 环境变量示例。 |
 | `go.mod`、`go.sum` | Go 版本和第三方依赖清单。 |
 | `.dockerignore` | 控制 Docker 构建时不进入上下文的文件。 |

@@ -1,4 +1,4 @@
-# netcup + 1Panel 部署：从 xhosts RustFS 读取原图。
+# 免费云 + 1Panel 部署：从 xhosts RustFS 读取原图。
 # OpenResty 将 xhosts 的上传通知转发到本机回环地址的 5002 端口。
 services:
   bijin:
@@ -29,7 +29,7 @@ services:
       EVENTS_LISTEN: ${EVENTS_LISTEN:-}
       EVENTS_TOKEN: ${EVENTS_TOKEN:-}
       GOMEMLIMIT: ${GOMEMLIMIT:-3GiB}
-    cpus: ${CPUS:-6}
+    cpus: ${CPUS:-4}
     mem_limit: ${MEM_LIMIT:-4g}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5001/api/health"]

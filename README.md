@@ -1,12 +1,12 @@
 # 美人
 
-部署在 netcup 上的图片瀑布流相册，对象存储照片存放在 xhosts 的 RustFS 桶 `jan`，网址 `https://csb.zedy.cc`。打开先登录，再看图。点一张图看大图，再点大图回到刚才的位置。
+部署在免费云上的图片瀑布流相册，对象存储照片存放在 xhosts 的 RustFS 桶 `jan`，网址 `https://csb.zedy.cc`。打开先登录，再看图。点一张图看大图，再点大图回到刚才的位置。
 
 同一个服务还给其他网站提供公开的随机壁纸接口 `https://csb.zedy.cc/v1/backgrounds/random`（原 nas-background 的功能，见下文「随机壁纸接口」），也可以把你选定的原图分享成免登录的图片链接（见下文「原图分享」）。
 
 ## 启动
 
-在 netcup 的 `/opt/1panel/apps/web_bijin` 里：
+在免费云的 `/opt/1panel/apps/web_bijin` 里：
 
 1. 复制配置：`cp docker-compose.example.yaml docker-compose.yml`，再执行 `cp .env.example .env`
 2. 改 `AUTH_USER` 和 `AUTH_PASS` 为你的登录账号；照片全在对象存储时，`PHOTOS_DIR` 指向一个空目录即可
@@ -74,7 +74,7 @@ S3 使用当前凭据签发 15 分钟有效的单对象 PUT 地址，浏览器�
 
 ### 上传通知（RustFS）
 
-开启后，往桶里上传或删除照片，通常 0–5 秒就进出图库，不用等定时扫描。生产通知从 xhosts 发送到 netcup：
+开启后，往桶里上传或删除照片，通常 0–5 秒就进出图库，不用等定时扫描。生产通知从 xhosts 发送到免费云：
 
 1. RustFS 的 compose 环境变量：`RUSTFS_NOTIFY_ENABLE=true`、`RUSTFS_NOTIFY_WEBHOOK_ENABLE_BIJIN=on`、`RUSTFS_NOTIFY_WEBHOOK_ENDPOINT_BIJIN=https://csb.zedy.cc/s3-events`、`RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_BIJIN=<与 EVENTS_TOKEN 相同>`、`RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR_BIJIN=/notify/bijin`（挂载 `./notify:/notify`），以及放行 `RUSTFS_OUTBOUND_ALLOW_ORIGINS=https://csb.zedy.cc`，然后重启 RustFS。
 2. OpenResty 将 `/s3-events` 转发到本机 5002。来源限制为 xhosts，Bijin 校验 Bearer 令牌。
@@ -132,7 +132,7 @@ S3 使用当前凭据签发 15 分钟有效的单对象 PUT 地址，浏览器�
 - 大图上方的「停止分享」立即让服务器拒绝旧链接的新访问；再次复制开启新分享时生成新链接，旧链接不会恢复。
 - 同名替换、移动或删除原图使旧链接失效，新原图必须重新分享。分享以开启时核对的原文件为准；发送前核对完整内容，大小与修改时间未变的替换也不能通过旧链接公开。
 - 进入单本相册，点右上角的链条图标「管理分享」后可勾选「只看已分享」，找到图片后逐张打开大图管理；停止分享后它会从该筛选结果移除。照片页只用来浏览，没有「管理分享」。
-- 分享原图经过 netcup 转发，不跳到对象存储的短期签名地址，也不提供长期浏览器缓存，以便及时核对停止分享。已经下载或被其他网站保存的图片无法收回。
+- 分享原图经过免费云上的 Bijin 转发，不跳到对象存储的短期签名地址，也不提供长期浏览器缓存，以便及时核对停止分享。已经下载或被其他网站保存的图片无法收回。
 - 相册、图库列表、缩略图与普通原图入口仍需登录。随机壁纸保持现状，未分享的原图也可能有公开的壁纸成品。
 
 分享设计与验收项见 `docs/image-hosting-plan.md`。
@@ -186,7 +186,7 @@ S3 使用当前凭据签发 15 分钟有效的单对象 PUT 地址，浏览器�
 | `AUTH_USER` | （无，必填；示例 `juen`） | 登录用户名；没填时 `docker compose` 报错 |
 | `AUTH_PASS` | （无，必填） | 登录密码；没填时 `docker compose` 报错，不会用默认密码启动 |
 | `AUTH_TWO_STEP_SECRET` | 空 | 两步验证密钥，由 `scripts/two-step.sh` 写入；留空只用密码 |
-| `THUMB_WORKERS` | CPU 数的约三分之二 | 同时生成缩略图的张数；netcup 用 4 |
+| `THUMB_WORKERS` | CPU 数的约三分之二 | 同时生成缩略图的张数；免费云用 4 |
 | `EVENTS_LISTEN` | 空 | 上传通知端口，例如 `:5002`；留空则关闭 |
 | `EVENTS_TOKEN` | 空 | 上传通知令牌，至少 16 位，与 RustFS 端相同 |
 | `SCAN_EVERY` | `2m`，开通知后 `30m` | 自动再扫间隔，最短 10 秒 |
@@ -224,7 +224,7 @@ docker compose down
 docker compose up -d --build
 ```
 
-开发与测试在 netcup 的隔离目录进行，使用 Node.js 24.22.1+ 与 Go 1.27.3+。临时构建文件放在磁盘目录（例如设置 `TMPDIR=/var/tmp/bijin-build`），避免占用内存盘；构建容器限制为 2 核、最多 6 GiB 内存。先创建临时目录，再执行：
+开发与测试在免费云的隔离目录进行，使用 Node.js 24.22.1+ 与 Go 1.27.3+。临时构建文件放在磁盘目录（例如设置 `TMPDIR=/var/tmp/bijin-build`），避免占用内存盘；构建容器限制为 2 核、最多 6 GiB 内存。先创建临时目录，再执行：
 
 ```bash
 mkdir -p /var/tmp/bijin-build

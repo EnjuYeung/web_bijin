@@ -587,3 +587,8 @@ Go 标准库和 `x/image` 只能解码 WebP。选 `github.com/gen2brain/webp`：
 - xhosts 的私有 `jan` 桶保存完整对象，Bijin 保留原有对象路径。应用和浏览器均使用同一 HTTPS S3 地址，原图读取不依赖 netcup 的存储分层。
 - 在完成正文和元数据校验后更新已有存储的连接配置。相同对象键、ETag 和修改时间维持照片索引，已校验 SHA-256 的分享随源地址迁移。
 - 通知经现有 HTTPS 站点转发，入口限制源 IP 并校验原有令牌。发送端使用持久队列。
+
+## 2026-12-12 11:56:39 CST：部署环境以免费云为准
+
+- 生产 Bijin 运行在免费云（AMD EPYC 9754 4 核、7.4 GiB 内存、Debian 13、1Panel），容器限 4 核、4 GB；原图在 xhosts 的 `jan` 桶，同机不再运行 RustFS，也没有冷数据分层。用户批准相应修改 `AGENTS.md`，README、ARCHITECTURE、CODE_MAP 与部署示例同步更新，示例的默认 CPU 上限由 6 改为 4。
+- 历史决策、变更记录和 `docs/*-plan.md` 中的 netcup 字样保留原样，它们记录的是当时的环境。
