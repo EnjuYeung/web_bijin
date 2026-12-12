@@ -2,7 +2,7 @@
 
 ## 测试环境
 
-2026-12-12，免费云（AMD EPYC 9754 4 核、7.4 GiB、Debian 13）。在独立 git worktree（分支 `wallpaper-later`，基于 master `402a378`）中开发和测试，不使用生产目录、数据和容器。Go 在 `golang:1.27.3-alpine`（`CGO_ENABLED=0`、`-tags nodynamic`）运行，前端在 `node:24.22.1-alpine`，浏览器测试在 `mcr.microsoft.com/playwright:v1.63.0-noble`（Chromium、Firefox、WebKit）。S3 行为由仓库自带的 S3 模拟服务和 `httptest` 提供，没有连接 xhosts。耗时测量的容器限 4 核，与生产相同。
+2026-12-12，免费云（AMD EPYC 9754 4 核、7.4 GiB、Debian 13）。在独立 git worktree（分支 `wallpaper-later`，基于 master `402a378`）中开发和测试，不使用生产目录、数据和容器。Go 在 `golang:1.27.3-alpine`（`CGO_ENABLED=0`、`-tags nodynamic`）运行，前端在 `node:24.22.1-alpine`，浏览器测试在 `mcr.microsoft.com/playwright:v1.63.0-noble`（Chromium、Firefox、WebKit）。S3 行为由仓库自带的 S3 模拟服务和 `httptest` 提供，没有连接 xhosts。耗时测量的容器限 4 核，与生产相同。上线在生产目录 `/opt/1panel/apps/web_bijin` 和容器 `bijin`（限 4 核、4 GiB）进行，不登录。
 
 ## 测试方法
 
@@ -13,6 +13,7 @@
 - 耗时：一次性测试（不提交）模拟 24 张 6000×4000 或 4000×6000、平均 6.9 MB 的 JPEG 同时到达，4 个名额，每 20 ms 采样一次 Go 堆。改动后跑两次 24 张、三次单张；同一时段在改动前的 master `402a378` 上跑一次 24 张作对比。
 - 另用一次性测试打印真实的日志行，核对 `wallpapers=later` 和 `wallpapers later` 两种行的字段。
 - 最终提交：`gofmt -l`、`go vet`、Go 全量测试、前端 typecheck、单元测试和构建；清空 `photos/` 和测试数据目录后，跑全部浏览器测试。
+- 上线：先在线备份数据库，构建好新镜像再切换容器。不登录生产，只检查健康接口、随机壁纸和已有分享链接，并核对切换前后各表行数、启动扫描结果和残留的原图临时文件。
 
 ## 测试结果
 
@@ -45,12 +46,17 @@
   - 前端 typecheck 通过，单元测试 47 / 47，构建通过。
   - 浏览器测试第一次 132 / 133：WebKit 里的 `a refused confirmation shows its reason inside the dialog and going back clears it` 报浏览器已关闭，并留下 6.2 GB 的崩溃转储。这个文件在 WebKit 上重复 3 遍，30 / 30 通过；整套再跑一次，133 / 133 通过（6.6 min），没有崩溃转储。
 - 生产数据目录所在磁盘剩余 80 GB（只读查看），可以放下 2 GiB 的后补原图上限。
+- 生产：`97970a6` 推送 master。
+  - 部署前在线备份数据库 `/root/bijin-backup-20261212-1726-pre-wallpaper-later.db`（`quick_check` 通过），旧镜像 `1209de359532` 标为 `bijin:rollback-20261212-pre-wallpaper-later`。
+  - 新镜像 `d0cfc37cac7e`，17:27:31 切换，6 秒后 healthy，重启 0 次。启动扫描 18,351 张，移除 0、失败 0、来源错误 0。
+  - 各表行数与部署前完全一致（照片 18,351、分享记录 18,944、有效分享 1,017、壁纸 18,431）。没有残留的原图临时文件，日志没有警告或错误。
+  - 本机端口和公开域名的健康检查 200，随机壁纸 200（WebP），3 条现有分享链接的字节数和 SHA-256 与记录一致。
 
 ## 测试结论
 
-批量上传时照片进相册的时间缩短到原来的约三分之一，单张不变。全部测试通过，未部署。
+批量上传时照片进相册的时间缩短到原来的约三分之一，单张不变。全部测试通过，已部署生产。生产数据、分享和壁纸保持不变。
 
 未测项：
-- 模拟的存储在本机，不含到 xhosts 的网络延迟和生产照片的实际大小分布。
+- 模拟的存储在本机，不含到 xhosts 的网络延迟和生产照片的实际大小分布。生产上的实际效果要等下一次批量上传后看日志。
 - 进程在后补过程中重启：只单独测了启动时清掉原图，以及扫描补缺失壁纸（已有测试）；没有真的在后补途中重启进程。
 - `TestQueryScale` 压力测试未跑。
