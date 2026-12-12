@@ -94,6 +94,7 @@
 | `photo_lead_test.go` | `first` 让大图地址的照片领先第一页：只在同一相册 / 已分享范围内、已在本页的移到最前不重复、不存在时不改动。 |
 | `batch_sharing_test.go` | 批量分享：真实 HTTP、来源、SQLite、并发交错、旧执行轮次、重启中断与原图字节。 |
 | `frontend/tests/sharing.spec.ts` | Chromium / WebKit 的真实复制、外站引用、手动复制、回答丢失、「只看已分享」与手机布局。 |
+| `frontend/tests/review-fixes.spec.ts` | 2026-12-12 评审修复的浏览器回归：等待下一页时后退或点上一张不跳图、大图地址一次请求显示且找不到时立即提示、批量失败原因「显示更多」。 |
 | `frontend/tests/batch-sharing.spec.ts` | Chromium / WebKit 的批量操作、复制、恢复、筛选、确认弹窗内显示被拒绝的原因、任务处理中「只看已分享」不重读而结束时只读一次、「管理分享」默认收起与收起清理、照片页没有「管理分享」、封面分享标记与分享状态筛选、已结束结果只在发起页自动显示及手机布局。 |
 | `recognizer_test.go` | 识别服务：配置校验与门禁、Key 只写不读 / 同服务沿用 / 换服务重填、假 OpenAI 格式服务上的请求内容（无 temperature、JSON Schema、推理强度）与逐条检查、去掉 JSON Schema 重试、各类失败与 50 秒期限、假 Claude 服务上的 Messages API 请求、测试不保存。 |
 | `organize_test.go` | 作者 / 模特（全部经 `applyOrganize` / `POST /api/organize`）：名字规范化、替换 / 顺序 / 清空 / 大小写复用、重开数据库后仍在、改名合并与删除、登录 / 同源 / JSON 门禁、第一版逐项写接口已删除、非法输入、失效记录与清理。 |
