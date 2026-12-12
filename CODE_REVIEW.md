@@ -18,7 +18,7 @@
 | 性能：打开失效大图地址读完整个图库 | 实测 | 已修复。第一页带 `first`，照片排在最前或立即提示找不到，见 DECISIONS「打开大图地址时这张照片排在瀑布流第一位」。`TestOpenedPhotoLeadsFirstPage`、`review-fixes.spec.ts` 03 |
 | 性能：存储事件耗时需要分段记录 | 日志不足 | #10 已修复。`storage event` 日志分出等待、存储请求（时间与次数）、进相册与壁纸完成的时间。模拟批量显示时间主要花在等名额，存储请求约占 1%，暂不合并 HEAD，见 DECISIONS「存储事件分段记录耗时，暂不合并元数据请求」。`TestStorageEventLogsWhereTimeWent` |
 
-延后项已于 2026-12-12 登记为 GitHub Issues（`EnjuYeung/web_bijin`）#7–#10，同日处理，提交 `079faf6`..`b61f3d6`。
+延后项已于 2026-12-12 登记为 GitHub Issues（`EnjuYeung/web_bijin`）#7–#10，同日处理并部署生产，提交 `079faf6`..`b61f3d6`，Issues 已关闭。
 
 ## 证明边界
 
