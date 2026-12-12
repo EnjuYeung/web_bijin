@@ -29,6 +29,8 @@ export function BatchSharing({ albums }: { albums: string[] }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [manual, setManual] = useState<string[]>([]);
+  // How many failures of which task are listed; another task starts at 50 again.
+  const [failedShown, setFailedShown] = useState({ id: "", count: 50 });
   const alive = useRef(false);
   const busy = useRef(false);
   const selection = JSON.stringify(albums);
@@ -175,6 +177,7 @@ export function BatchSharing({ albums }: { albums: string[] }) {
   }
 
   const failed = current?.items?.filter(i => i.status === "failed") ?? [];
+  const shownFailures = current && failedShown.id === current.id ? failedShown.count : 50;
   const taskChoices = tasks.map(t => ({ value: t.id, label: `${new Date(t.created * 1000).toLocaleString("zh-CN")} · ${modeLabel(t)} · ${batchLabels[t.status]}` }));
   // The page shows the reason with a way to check again; the confirmation
   // shows it next to its own buttons, where 返回 leads back to the page.
@@ -220,8 +223,8 @@ export function BatchSharing({ albums }: { albums: string[] }) {
       </div>
       {!!failed.length && <details>
         <summary>{failed.length} 张处理失败，查看原因</summary>
-        <ul>{failed.slice(0, 50).map(i => <li key={i.id}>{i.name}：{i.error}</li>)}</ul>
-        {failed.length > 50 && <p>先显示 50 项；可以重试全部失败项。</p>}
+        <ul>{failed.slice(0, shownFailures).map(i => <li key={i.id}>{i.name}：{i.error}</li>)}</ul>
+        {failed.length > shownFailures && <Button variant="outline" onClick={() => setFailedShown({ id: current.id, count: shownFailures + 50 })}>显示更多（还有 {failed.length - shownFailures} 项）</Button>}
       </details>}
       <p className="text-sm text-muted-foreground">关闭页面后继续处理；任务结束后的记录保留 48 小时。取消剩余处理会保留已完成结果。</p>
     </div>}
