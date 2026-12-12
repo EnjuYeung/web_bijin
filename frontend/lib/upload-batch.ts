@@ -28,7 +28,19 @@ interface Row {
   id: string; file: File; path: string; phase: UploadPhase; percent: number; saved: boolean; message: string;
   task?: UploadTask; plan?: PreparedUpload; preparedAt: number;
   absent: boolean; blocked: boolean; active: boolean; queued: boolean; transferStarted: boolean;
+  // Its place in the view and the view last shown for it.
+  index?: number; view?: UploadRowView;
 }
+interface Totals { total: number; transfer: number; sent: number; ready: number; skipped: number; failed: number; unsettled: number; resumable: number }
+const noTotals = (): Totals => ({ total: 0, transfer: 0, sent: 0, ready: 0, skipped: 0, failed: 0, unsettled: 0, resumable: 0 });
+const sameRow = (a: UploadRowView, b: UploadRowView) => a.phase === b.phase && a.percent === b.percent && a.saved === b.saved &&
+  a.message === b.message && a.canResume === b.canResume && a.actionLabel === b.actionLabel;
+const sameBatch = (a: UploadBatchView, b: UploadBatchView) => (Object.keys(a) as (keyof UploadBatchView)[]).every(key => a[key] === b[key]);
+// Transfer progress reaches listeners at most once per frame; Node has no frames.
+const nextFrame = (run: () => void): (() => void) => {
+  if (typeof requestAnimationFrame === "function") { const id = requestAnimationFrame(run); return () => cancelAnimationFrame(id); }
+  const id = setTimeout(run, 16); return () => clearTimeout(id);
+};
 interface Options { adapter: UploadAdapter; limits: { maxBytes: number; maxFiles: number }; initialTarget: string; newID?: () => string }
 
 export function createUploadBatch({ adapter, limits, initialTarget, newID = () => crypto.randomUUID() }: Options) {
@@ -40,24 +52,68 @@ export function createUploadBatch({ adapter, limits, initialTarget, newID = () =
   const holds = new Set<symbol>(), releases = new Set<() => void>();
   const resumable = (row: Row) => !row.blocked && !row.active && !row.queued && !["done", "skipped", "expired"].includes(row.phase);
   const actionLabel = (row: Row) => row.phase === "uncertain" ? "继续确认" : row.phase === "waiting" ? "继续查看" : row.phase === "pending" || row.phase === "cancelled" ? "继续上传" : "重试";
-  function snapshot(): UploadBatchView {
-    const running = active > 0 || queue.length > 0;
-    const transferRows = rows.filter(row => row.phase !== "skipped");
-    const transferBytes = transferRows.reduce((sum, row) => sum + row.file.size, 0);
-    const sentBytes = transferRows.reduce((sum, row) => sum + row.file.size * row.percent / 100, 0);
-    return {
-      rows: rows.map(row => ({ id: row.id, path: row.path, size: row.file.size, phase: row.phase, percent: row.percent, saved: row.saved, message: row.message, canResume: resumable(row), actionLabel: actionLabel(row) })),
-      target, running, reading: !!reading,
-      configurationLocked: locked || running || !!reading,
-      hasPending: running || !!reading || rows.some(row => !row.saved && row.phase !== "done" && row.phase !== "skipped"),
-      canStart: !reading && rows.some(resumable), error, note,
-      totalBytes: rows.reduce((sum, row) => sum + row.file.size, 0), transferBytes, sentBytes,
-      percent: transferBytes ? Math.round(sentBytes / transferBytes * 100) : 100,
-      ready: rows.filter(row => row.phase === "done").length, skipped: rows.filter(row => row.phase === "skipped").length, failed: rows.filter(row => row.phase === "error").length,
-    };
+  // A change to one row rebuilds that row's view and adjusts the totals by its
+  // difference; adding or removing rows (rare) rebuilds everything. The view is
+  // built when read, and listeners hear once per turn of the event loop.
+  const rowView = (row: Row): UploadRowView => ({ id: row.id, path: row.path, size: row.file.size, phase: row.phase, percent: row.percent, saved: row.saved, message: row.message, canResume: resumable(row), actionLabel: actionLabel(row) });
+  function count(totals: Totals, row: UploadRowView, sign: 1 | -1) {
+    totals.total += sign * row.size;
+    if (row.phase !== "skipped") { totals.transfer += sign * row.size; totals.sent += sign * row.size * row.percent / 100; }
+    if (row.phase === "done") totals.ready += sign;
+    else if (row.phase === "skipped") totals.skipped += sign;
+    else if (row.phase === "error") totals.failed += sign;
+    if (!row.saved && row.phase !== "done" && row.phase !== "skipped") totals.unsettled += sign;
+    if (row.canResume) totals.resumable += sign;
   }
-  let view = snapshot();
-  function emit() { view = snapshot(); listeners.forEach(listener => listener()); }
+  let views: UploadRowView[] = [], totals = noTotals(), view: UploadBatchView | undefined;
+  let rebuild = true, stale = true;
+  const changed = new Set<Row>();
+  function snapshot(): UploadBatchView {
+    if (view && !stale) return view;
+    if (rebuild) {
+      totals = noTotals();
+      views = rows.map((row, index) => { row.index = index; row.view = rowView(row); count(totals, row.view, 1); return row.view; });
+    } else {
+      let copied = false;
+      for (const row of changed) {
+        const next = rowView(row);
+        if (sameRow(row.view!, next)) continue;
+        if (!copied) { views = views.slice(); copied = true; }
+        count(totals, row.view!, -1); count(totals, next, 1);
+        row.view = views[row.index!] = next;
+      }
+    }
+    rebuild = false; stale = false; changed.clear();
+    const running = active > 0 || queue.length > 0;
+    const next: UploadBatchView = {
+      rows: views, target, running, reading: !!reading,
+      configurationLocked: locked || running || !!reading,
+      hasPending: running || !!reading || totals.unsettled > 0,
+      canStart: !reading && totals.resumable > 0, error, note,
+      totalBytes: totals.total, transferBytes: totals.transfer, sentBytes: totals.sent,
+      percent: totals.transfer ? Math.round(totals.sent / totals.transfer * 100) : 100,
+      ready: totals.ready, skipped: totals.skipped, failed: totals.failed,
+    };
+    if (!view || !sameBatch(view, next)) view = next;
+    return view;
+  }
+  let notifying = false, cancelFrame: (() => void) | undefined;
+  function notify() {
+    cancelFrame?.(); cancelFrame = undefined;
+    listeners.forEach(listener => listener());
+  }
+  // Rows passed in changed; without rows only batch-wide state did.
+  function emit(...touched: Row[]) {
+    touched.forEach(row => changed.add(row)); stale = true;
+    if (notifying) return;
+    notifying = true;
+    queueMicrotask(() => { notifying = false; notify(); });
+  }
+  function emitProgress(row: Row) {
+    changed.add(row); stale = true;
+    if (!notifying && !cancelFrame) cancelFrame = nextFrame(() => { cancelFrame = undefined; notify(); });
+  }
+  function emitAll() { rebuild = true; emit(); }
   function setTask(row: Row, task: UploadTask) {
     row.task = task;
     if (task.saved) { row.saved = true; row.absent = false; row.percent = 100; }
@@ -102,14 +158,14 @@ export function createUploadBatch({ adapter, limits, initialTarget, newID = () =
     async function finish(task: UploadTask) {
       const deadline = adapter.now() + 120_000;
       while (valid()) {
-        showTask(row, task); emit();
+        showTask(row, task); emit(row);
         if (task.phase !== "processing") return;
         const remaining = deadline - adapter.now();
-        if (remaining <= 0) { row.phase = "waiting"; row.message = "原图已保存，等待处理；可继续查看。"; emit(); return; }
+        if (remaining <= 0) { row.phase = "waiting"; row.message = "原图已保存，等待处理；可继续查看。"; emit(row); return; }
         await adapter.wait(signal, Math.min(600, remaining));
         try { task = await request(() => adapter.status(task.id, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, deadline - adapter.now()))]))); }
         catch (err) {
-          if (valid() && adapter.now() >= deadline) { row.phase = "waiting"; row.message = "原图已保存，等待处理；可继续查看。"; emit(); return; }
+          if (valid() && adapter.now() >= deadline) { row.phase = "waiting"; row.message = "原图已保存，等待处理；可继续查看。"; emit(row); return; }
           throw err;
         }
       }
@@ -144,23 +200,23 @@ export function createUploadBatch({ adapter, limits, initialTarget, newID = () =
       }
       if (row.task && !row.absent) { await recover(); return; }
       if (!row.plan || (row.task?.target !== "local" && adapter.now() - row.preparedAt >= 14 * 60_000)) {
-        row.phase = "uploading"; row.percent = 0; row.message = "正在准备上传"; locked = true; emit();
+        row.phase = "uploading"; row.percent = 0; row.message = "正在准备上传"; locked = true; emit(row);
         const plan = await request(() => adapter.prepare({ target, path: row.path, size: row.file.size }, signal));
         if (!valid()) return;
         row.plan = plan; row.preparedAt = adapter.now(); setTask(row, plan.task);
         if (plan.task.phase === "skipped" || plan.task.phase === "error" || plan.task.saved) { await finish(plan.task); return; }
       }
       row.phase = "uploading"; row.percent = 0; row.message = "";
-      row.transferStarted = true; row.absent = false; emit();
+      row.transferStarted = true; row.absent = false; emit(row);
       const receipt = await request(() => adapter.transfer(row.plan!, row.file, signal, percent => {
-        if (valid()) { row.percent = Math.max(row.percent, Math.min(100, percent)); emit(); }
+        if (valid()) { row.percent = Math.max(row.percent, Math.min(100, percent)); emitProgress(row); }
       }));
       if (!valid()) return;
       if (receipt) {
         setTask(row, receipt);
         if (receipt.saved || receipt.phase === "skipped" || receipt.phase === "error") { await finish(receipt); return; }
       }
-      row.message = "正在确认原图保存结果"; emit();
+      row.message = "正在确认原图保存结果"; emit(row);
       const task = await request(() => adapter.confirm(row.task!.id, signal));
       if (valid()) await finish(task);
     } catch (err) {
@@ -181,19 +237,20 @@ export function createUploadBatch({ adapter, limits, initialTarget, newID = () =
   }
   function pump() {
     const runEpoch = epoch;
+    const started: Row[] = [];
     while (!holds.size && active < 4 && queue.length) {
       const row = queue.shift()!;
-      row.queued = false; row.active = true; active++;
+      row.queued = false; row.active = true; active++; started.push(row);
       const controller = new AbortController(); controllers.set(row, controller);
       void run(row, controller, runEpoch).finally(() => {
         if (epoch !== runEpoch) return;
         controllers.delete(row); row.active = false; active--;
         pump();
         if (!active && !queue.length) note = "本批任务已结束，请查看处理结果。";
-        emit();
+        emit(row);
       });
     }
-    emit();
+    emit(...started);
   }
   function stop() {
     epoch++;
@@ -210,14 +267,14 @@ export function createUploadBatch({ adapter, limits, initialTarget, newID = () =
     }
     controllers.clear(); active = 0;
     note = "已停止本批。已保存的原图继续后台照片处理；未确认项可继续确认。";
-    emit();
+    emitAll();
   }
   return {
-    getSnapshot: () => view,
+    getSnapshot: snapshot,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    setTarget(next: string) { if (view.configurationLocked) return; target = next; emit(); },
+    setTarget(next: string) { if (snapshot().configurationLocked) return; target = next; emit(); },
     async select(read: (signal: AbortSignal) => Selection | Promise<Selection>) {
-      if (view.running || reading) return;
+      if (snapshot().running || reading) return;
       const controller = new AbortController(); reading = controller; emit();
       try {
         const selection = await read(controller.signal);
@@ -236,16 +293,17 @@ export function createUploadBatch({ adapter, limits, initialTarget, newID = () =
         const skipped = [selection.skippedFolders ? "跳过 " + selection.skippedFolders + " 个子文件夹或隐藏文件夹" : "", selection.skippedFiles ? "跳过 " + selection.skippedFiles + " 个非图片或隐藏文件" : "", tooLarge ? "跳过 " + tooLarge + " 个空文件或超过上限的图片" : "", duplicates ? "忽略 " + duplicates + " 个重复选择" : ""].filter(Boolean);
         note = "新增 " + additions.length + " 张图片" + (skipped.length ? "；" + skipped.join("，") : "");
       } catch (err) { if (!controller.signal.aborted && !(err instanceof Error && err.name === "AbortError")) error = err instanceof Error ? err.message : "无法读取所选图片，请重试"; }
-      finally { if (reading === controller) { reading = undefined; emit(); } }
+      finally { if (reading === controller) { reading = undefined; emitAll(); } }
     },
-    remove(id: string) { if (view.running) return; rows = rows.filter(row => row.id !== id); if (!rows.length) { locked = false; note = ""; } emit(); },
-    clear() { if (view.running) return; stop(); rows = []; locked = false; error = ""; note = ""; emit(); },
+    remove(id: string) { if (snapshot().running) return; rows = rows.filter(row => row.id !== id); if (!rows.length) { locked = false; note = ""; } emitAll(); },
+    clear() { if (snapshot().running) return; stop(); rows = []; locked = false; error = ""; note = ""; emitAll(); },
     start(id?: string) {
       if (reading) return;
       const pending = rows.filter(row => (!id || row.id === id) && resumable(row));
       if (!pending.length) return;
       error = "";
       pending.forEach(row => { row.queued = true; queue.push(row); });
+      emit(...pending);
       pump();
     },
     stop,
@@ -255,6 +313,6 @@ export function createUploadBatch({ adapter, limits, initialTarget, newID = () =
       const token = Symbol(); holds.add(token);
       return () => { if (!holds.delete(token) || holds.size) return; [...releases].forEach(release => release()); pump(); };
     },
-    dispose() { stop(); listeners.clear(); },
+    dispose() { stop(); listeners.clear(); cancelFrame?.(); cancelFrame = undefined; },
   };
 }

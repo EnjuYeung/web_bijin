@@ -73,7 +73,7 @@
 | `frontend/components/settings-panel.tsx` | 四个子页（本地图库 / 对象存储 / 识别服务 / 随机壁纸）：标准标签页键盘操作、地址 `tab` 参数、扫描失败标记，未选中的卡片只隐藏；来源卡片、校验表单、添加/编辑/测试/删除对象存储、大图直连与浏览器访问地址、上传通知状态、识别服务卡片、随机壁纸卡片（数量与可复制的接口地址）；扫描中短时刷新。 |
 | `frontend/components/recognizer-settings.tsx` | 设置页「识别服务」卡片：服务、接口地址、只写的 API Key、模型名、推理强度；测试（不保存）、保存、删除。 |
 | `frontend/components/upload-panel.tsx` | 上传页：读取保存位置（标题右侧下拉）、选择 / 拖入文件、显示批次与操作；离开提醒读取 module 的待完成事实。 |
-| `frontend/lib/upload-batch.ts` | 上传批次 module：名单与位置、四路执行、停止、保存核对、续查 / 处理重试、失效与旧回调隔离；`hold()` 协调浏览器离开决定，暂缓后续请求。 |
+| `frontend/lib/upload-batch.ts` | 上传批次 module：名单与位置、四路执行、停止、保存核对、续查 / 处理重试、失效与旧回调隔离；`hold()` 协调浏览器离开决定，暂缓后续请求；视图只重建变化的行、统计按差值增减，通知按轮合并、进度按帧合并。 |
 | `frontend/lib/upload-http.ts` | 上传 HTTP / XHR adapter：协议验证、有界请求和保存核对，向批次提供外部事实。 |
 | `frontend/lib/upload.ts` | 非递归文件选择 / 拖入读取，XHR 进度、取消及本地保存回执，取消等待。 |
 | `frontend/components/login.tsx` | 登录表单（开启两步验证时显示动态码框）、错误与锁定提示、退出后的「已退出登录」提示并通知其他标签页、安全返回地址。 |
@@ -116,7 +116,7 @@
 | `frontend/tests/s3_fixture.py` | 仅监听本机的 S3 浏览器测试服务，使用生成的测试图片，接受预签名读写、条件写入与任务元数据，并按 `response-*` 参数返回响应头，不连接真实桶。 |
 | `upload_test.go` | 上传核心验收：保存/索引/缩略图/壁纸、本地保存的文件为 0644、身份与来源检查、非法路径/图片、传输中断、并发同名不覆盖、符号链接、S3 现有凭据与坏图误报回归。 |
 | `upload_verification_test.go` | 核对已保存原图、S3 内存与真实对象差异、不存在与故障、冲突、流式断传和鉴权。 |
-| `frontend/tests/upload-batch.test.mjs` | 通过批次 interface 与受控 adapter 验证执行顺序、传输次数、四路上限、停止 / 失效及恢复。 |
+| `frontend/tests/upload-batch.test.mjs` | 通过批次 interface 与受控 adapter 验证执行顺序、传输次数、四路上限、停止 / 失效及恢复，以及大批量时只重建变化的行、每次通知的统计与逐行重算一致。 |
 | `frontend/tests/upload-recovery.spec.ts` | Chromium / WebKit 的真实 Go 本地 / S3 响应丢失、逐项恢复、停止、离开提醒与任务失效。 |
 | `frontend/tests/upload.spec.ts` | 单/多图、本地/S3、文件夹直属图片、多文件夹拖入不读取子目录、失败重试、同名跳过，以及两种主题与 320–1440 px 布局。 |
 | `scan_test.go` | 测试照片扫描、格式识别和异常文件处理；清理消失照片时一张暂时查不了不影响其余照片。 |

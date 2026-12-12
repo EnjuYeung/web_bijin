@@ -199,3 +199,60 @@ test("selection validates size and duplicates, and an overfull addition preserve
   await add(small, "first.jpg"); await add(small, "second.jpg");
   assert.equal(small.getSnapshot().rows.length, 1); assert.match(small.getSnapshot().error, /最多添加 1/);
 });
+
+// The totals as they were computed from every row before the view became
+// incremental; the incremental view must always agree with them.
+function recount(view) {
+  const moving = view.rows.filter(row => row.phase !== "skipped");
+  const transferBytes = moving.reduce((sum, row) => sum + row.size, 0), sentBytes = moving.reduce((sum, row) => sum + row.size * row.percent / 100, 0);
+  return {
+    totalBytes: view.rows.reduce((sum, row) => sum + row.size, 0), transferBytes, percent: transferBytes ? Math.round(sentBytes / transferBytes * 100) : 100,
+    ready: view.rows.filter(row => row.phase === "done").length, skipped: view.rows.filter(row => row.phase === "skipped").length, failed: view.rows.filter(row => row.phase === "error").length,
+    canStart: !view.reading && view.rows.some(row => row.canResume),
+    hasPending: view.running || view.reading || view.rows.some(row => !row.saved && row.phase !== "done" && row.phase !== "skipped"),
+  };
+}
+const shown = view => ({ totalBytes: view.totalBytes, transferBytes: view.transferBytes, percent: view.percent, ready: view.ready, skipped: view.skipped, failed: view.failed, canStart: view.canStart, hasPending: view.hasPending });
+const numbered = n => Array.from({ length: n }, (_, i) => photo(i + ".jpg", 10 + i));
+test("a large batch rebuilds only changed rows and keeps every total exact", async () => {
+  const index = path => Number(path.split(".")[0]);
+  const { batch } = rig({
+    prepare: async input => index(input.path) % 5 === 0
+      ? { task: task("t" + input.path, { phase: "skipped", path: input.path }) }
+      : { task: task("t" + input.path, { path: input.path }), url: "/put", method: "PUT", headers: {} },
+    transfer: async (plan, _file, _signal, progress) => {
+      progress(30); progress(70);
+      return index(plan.task.path) % 7 === 0 ? task(plan.task.id, { phase: "error", transferRetryable: true }) : done(plan.task.id);
+    },
+  });
+  await batch.select(() => selection(...numbered(300)));
+  let notices = 0;
+  const rowViews = new Set();
+  batch.subscribe(() => {
+    notices++;
+    const view = batch.getSnapshot();
+    assert.deepEqual(shown(view), recount(view));
+    view.rows.forEach(row => rowViews.add(row));
+  });
+  batch.start(); await idle(batch); await ticks();
+  const view = batch.getSnapshot();
+  assert.deepEqual(shown(view), recount(view));
+  assert.equal(view.skipped, 60); assert.equal(view.failed, 34); assert.equal(view.ready, 206);
+  // Before, every notice rebuilt all 300 rows (hundreds of thousands of row
+  // views here); now each row is rebuilt only when it changes.
+  assert.ok(rowViews.size < 300 * 8, "row views built: " + rowViews.size);
+  assert.ok(notices < 300 * 4, "notices: " + notices);
+  assert.equal(batch.getSnapshot(), view, "an unchanged batch keeps its view");
+});
+test("stopping a large batch keeps totals exact and every row resumable or settled", async () => {
+  const gates = [];
+  const { batch } = rig({ transfer: (_plan, _file, _signal, progress) => { progress(50); const gate = later(); gates.push(gate); return gate.promise; } });
+  await batch.select(() => selection(...numbered(40)));
+  batch.start(); await ticks();
+  gates[0].resolve(done("task-1")); await ticks();
+  batch.stop(); await ticks();
+  const view = batch.getSnapshot();
+  assert.deepEqual(shown(view), recount(view));
+  assert.equal(view.running, false); assert.equal(view.ready, 1); assert.equal(view.canStart, true);
+  assert.ok(view.rows.every(row => row.phase === "done" || row.canResume), "rows: " + view.rows.map(row => row.phase).join(","));
+});
