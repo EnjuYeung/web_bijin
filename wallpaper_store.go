@@ -1,0 +1,159 @@
+package main
+
+import (
+	"database/sql"
+)
+
+func (s *store) migrateWallpapers() error {
+	_, err := s.db.Exec(`
+CREATE TABLE IF NOT EXISTS wallpapers (
+  photo_id INTEGER NOT NULL,
+  profile TEXT NOT NULL,
+  source_version TEXT NOT NULL,
+  orientation TEXT NOT NULL,
+  width INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  color TEXT NOT NULL,
+  file TEXT NOT NULL,
+  PRIMARY KEY (photo_id, profile)
+);
+CREATE INDEX IF NOT EXISTS wallpapers_sha256 ON wallpapers(sha256);
+`)
+	return err
+}
+
+// wallCurrent keeps wallpapers of removed, broken or changed photos out.
+const wallCurrent = ` FROM wallpapers w JOIN photos p ON p.id = w.photo_id
+ WHERE p.broken = 0 AND p.width > 0 AND p.height > 0 AND w.source_version = p.source_version`
+
+func (s *store) wallpaperFile(sha string) (string, bool, error) {
+	var file string
+	err := s.db.QueryRow(`SELECT w.file`+wallCurrent+` AND w.sha256 = ? LIMIT 1`, sha).Scan(&file)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	return file, err == nil, err
+}
+
+func (s *store) wallpapersOf(photoID int64) ([]wallpaper, error) {
+	rows, err := s.db.Query(`SELECT photo_id, profile, source_version, orientation, width, height, bytes, sha256, color, file
+	  FROM wallpapers WHERE photo_id = ?`, photoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []wallpaper
+	for rows.Next() {
+		var v wallpaper
+		if err := rows.Scan(&v.PhotoID, &v.Profile, &v.SourceVersion, &v.Orientation, &v.Width, &v.Height,
+			&v.Bytes, &v.SHA256, &v.Color, &v.File); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *store) replaceWallpapers(photoID int64, list []wallpaper) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM wallpapers WHERE photo_id = ?`, photoID); err != nil {
+		return err
+	}
+	for _, v := range list {
+		if _, err := tx.Exec(`INSERT INTO wallpapers (photo_id, profile, source_version, orientation, width, height, bytes, sha256, color, file)
+		  VALUES (?,?,?,?,?,?,?,?,?,?)`, photoID, v.Profile, v.SourceVersion, v.Orientation, v.Width, v.Height, v.Bytes, v.SHA256, v.Color, v.File); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.cache.wallRevision.Add(1)
+	return nil
+}
+
+func (s *store) deleteWallpapers(photoID int64) error {
+	_, err := s.db.Exec(`DELETE FROM wallpapers WHERE photo_id = ?`, photoID)
+	if err == nil {
+		s.cache.wallRevision.Add(1)
+	}
+	return err
+}
+
+// wallStats is what the settings page shows about wallpapers.
+type wallStats struct {
+	Photos    int   `json:"photos"`
+	Ready     int   `json:"ready"`
+	Landscape int   `json:"landscape"`
+	Portrait  int   `json:"portrait"`
+	Square    int   `json:"square"`
+	Bytes     int64 `json:"bytes"`
+}
+
+func (s *store) wallpaperStats() (wallStats, error) {
+	return s.cache.wallStats.get(&s.cache.wallRevision, func(uint64) (wallStats, error) {
+		return s.loadWallpaperStats()
+	})
+}
+
+func (s *store) loadWallpaperStats() (wallStats, error) {
+	var st wallStats
+	tx, err := s.db.Begin()
+	if err != nil {
+		return st, err
+	}
+	defer tx.Rollback()
+	photos, err := tx.Query("SELECT display_path FROM photos WHERE " + visiblePhotos)
+	if err != nil {
+		return st, err
+	}
+	for photos.Next() {
+		var path string
+		if err := photos.Scan(&path); err != nil {
+			photos.Close()
+			return st, err
+		}
+		if wantsWallpaper(path) {
+			st.Photos++
+		}
+	}
+	err = photos.Err()
+	photos.Close()
+	if err != nil {
+		return st, err
+	}
+	rows, err := tx.Query(`SELECT w.photo_id, w.orientation, w.bytes` + wallCurrent)
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+	seen := map[int64]bool{}
+	for rows.Next() {
+		var id, size int64
+		var orientation string
+		if err := rows.Scan(&id, &orientation, &size); err != nil {
+			return st, err
+		}
+		st.Bytes += size
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		st.Ready++
+		switch orientation {
+		case "landscape":
+			st.Landscape++
+		case "portrait":
+			st.Portrait++
+		default:
+			st.Square++
+		}
+	}
+	return st, rows.Err()
+}

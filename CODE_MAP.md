@@ -7,7 +7,7 @@
 1. `README.md`：了解项目用途和使用方法。
 2. `ARCHITECTURE.md`：了解技术栈、数据流和主要设计。
 3. `main.go`、`config.go`：了解程序如何启动。
-4. `source.go`、`photo_processing.go`、`scan.go`、`events.go`、`store.go`、`thumb.go`、`wallpaper.go`：了解照片如何进入图库并生成壁纸。
+4. `source.go`、`photo_processing.go`、`scan.go`、`events.go`、`store.go`、`thumb.go`、`wallpaper.go`：了解照片如何进入图库并生成壁纸；壁纸的接口和表在 `wallpaper_http.go`、`wallpaper_store.go`。
 5. `server.go`、`auth.go`、`totp.go`、`upload.go`：了解页面、接口、登录和两步验证。
 6. `sharing.go`、`share_store.go`、`batch_sharing.go`、`batch_store.go`：了解原图分享与按相册批量分享。
 7. `frontend/components/album-app.tsx`、`frontend/components/photo-gallery.tsx`、`frontend/app/globals.css`：了解浏览器界面。
@@ -32,13 +32,15 @@
 | `store.go` | 管理 SQLite 照片索引，包括建表、查询、更新、按来源计数和删除；提交每次变化后更新缓存版本，来源统计按照片版本复用；数据库权限收紧为 0600。 |
 | `query_cache.go` | 不可变的版本缓存、同一缓存的单次构建、按数量/字节/空闲时间限制的 LRU，以及照片提交后的失效规则；缓存锁与数据库等待分开。 |
 | `query_photos.go` | album_path 回填与部分索引、轻量图库 ID 集合、按 seed 缓存随机顺序、游标二分定位与本页主键查询、大图地址的照片排在第一页最前、相册汇总及索引选封面。 |
-| `query_wallpapers.go` | 轻量壁纸候选与有上限的筛选缓存，先按照片均匀抽取再抽规格，最终查询重新检查当前版本和筛选条件。 |
+| `query_wallpapers.go` | 随机壁纸的筛选条件、轻量候选与有上限的筛选缓存，先按照片均匀抽取再抽规格，最终查询重新检查当前版本和筛选条件。 |
 | `source.go` | 图片源集合：本地目录与多个 S3 兼容存储的列举、读取和 Stat（404 按完整对象键列举核实，区分确认不存在与存储暂时无法确认），按索引键分派，通知按桶与前缀匹配存储，大图预签名（按版本复用），Region 自动识别、连接测试和中文错误提示。 |
 | `scan.go` | 定时或按需逐个扫描图片源，边列举边并发处理新增、变化、删除和损坏的图片，缩略图提交后接着生成壁纸、给缺壁纸的旧照片补生成；单个来源失败只保留它自己的索引，扫描期间新加的照片不被清理。 |
 | `events.go` | 上传通知：校验令牌后立即应答，后台按 key 向存储 Stat 当前状态再入库或删除，同 key 合并、临时失败重试，并记录通知状态。 |
 | `photo_processing.go` | 逐图处理模块：处理列举对象、同步当前源状态、取得匹配版本的缩略图、按版本清理；内部安排可取消的每图锁、生成名额、来源版本校验和缩略图/索引/壁纸提交顺序，返回明确的完成与重试事实。 |
 | `thumb.go` | 在有限的并发名额内读取并完整验证图片（每张照片一把锁），应用 EXIF 方向，原子保存按来源版本区分的 JPEG 缩略图，并把解码好的图片交给壁纸生成；删除照片时一并删掉它的缩略图和壁纸文件。 |
-| `wallpaper.go` | 随机壁纸：规格与方图规则、按 Sharp 方式取整的缩放、WebP 编码与原子保存、壁纸表的读写与统计、公开的 `/v1/backgrounds/random` 和 `/media/sha256/…webp`、跨域预检。 |
+| `wallpaper.go` | 随机壁纸的生成：规格与方图规则、按 Sharp 方式取整的缩放、WebP 编码与原子保存、成品是否齐全的检查；单图版本、锁和提交顺序仍由 `photo_processing.go` 控制。 |
+| `wallpaper_http.go` | 随机壁纸的公开接口：参数解析、`/v1/backgrounds/random`（跳转或 JSON）、`/media/sha256/…webp`、跨域头与预检；`publicHeaders` 也供分享链接使用。 |
+| `wallpaper_store.go` | 壁纸表的建表、按照片读写与删除、当前版本过滤，以及设置页的壁纸统计。 |
 | `meta.go` | 处理照片标题、格式和日期等通用信息。 |
 | `order.go` | 计算带 seed 的照片 rank、解析和生成 rank/id 游标，排序与分页由 query_photos.go 复用。 |
 | `album.go` | 定义直接父目录相册、根目录标识和相册显示名称，校验相册路径；数量、最早时间和最新封面由索引查询聚合。 |

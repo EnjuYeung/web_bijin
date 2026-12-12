@@ -5,6 +5,12 @@ import (
 	"math/rand/v2"
 )
 
+// wallFilter narrows the random choice; zero values match everything.
+type wallFilter struct {
+	orientation, profile string
+	minW, minH           int
+}
+
 type wallCandidate struct {
 	profile, orientation string
 	width, height        int
