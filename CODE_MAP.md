@@ -59,8 +59,8 @@
 |---|---|
 | `frontend/app/layout.tsx` | Next.js 页面外壳、元数据（不含标题）和首屏主题/侧栏偏好脚本，不请求用户数据。 |
 | `frontend/app/page.tsx`、`frontend/app/login/page.tsx` | 首页与登录页静态导出入口；登录页标题「Juen's」，首页标题由 `album-app.tsx` 按当前页面渲染。 |
-| `frontend/components/album-app.tsx` | 标题、导航、网站标题折叠交互、按需加载设置页、上传页、整理页与视图选择；顶部「管理分享」开关（只显示链条图标，只在相册列表与单本相册页，默认收起）；侧栏底部退出登录，其他标签页退出或返回键恢复旧页面时转到登录页。 |
-| `frontend/components/photo-gallery.tsx` | 游标分页、虚拟瀑布流、hash 大图（首次加载时该照片排在第一位，未加载的地址重新开始而不逐页查找）、照片信息（点击所属相册名进入对应相册）、键盘/触摸切换（等待下一页只属于发起的照片）、焦点和滚动恢复；已分享筛选切换重置分页，停止后移出筛选结果。 |
+| `frontend/components/album-app.tsx` | 标题、导航、桌面字标折叠与手机顶部菜单、按需加载设置页、上传页、整理页与视图选择；顶部「管理分享」开关（只显示链条图标，只在相册列表与单本相册页，默认收起）；侧栏底部退出登录，其他标签页退出或返回键恢复旧页面时转到登录页。 |
+| `frontend/components/photo-gallery.tsx` | 游标分页、虚拟瀑布流、hash 大图（首次加载时该照片排在第一位，未加载的地址重新开始而不逐页查找）、大图序号与照片信息（点击所属相册名进入对应相册）、键盘/触摸切换（等待下一页只属于发起的照片）、焦点和滚动恢复；已分享筛选切换重置分页，停止后移出筛选结果。 |
 | `frontend/components/albums.tsx` | 文件夹相册封面、数量、「作者 · 模特」、封面左上角分享标记、作者 / 模特多选与分享状态单选筛选（本次访问内保留）、排序工具（名称 / 作者 / 模特 / 添加日期与升降序）、空态与重试。 |
 | `frontend/components/option-select.tsx` | 基于 Base UI Select 的单选下拉，与名字下拉同一套弹层样式；用于相册排序、整理页的填写情况、设置页的寻址方式和上传页的保存位置；项目里不再使用原生下拉。 |
 | `frontend/lib/album-organizer.ts` | 整理相册 deep module：已确认资料 + 未确认意图的最新预览、临时人物身份、页面内统一顺序、明确拒绝、待确认 / 核对 / 原编号重试与保存状态。 |
@@ -83,7 +83,7 @@
 | `frontend/lib/upload.ts` | 非递归文件选择 / 拖入读取，XHR 进度、取消及本地保存回执，取消等待。 |
 | `frontend/components/login.tsx` | 登录表单（开启两步验证时显示动态码框）、错误与锁定提示、退出后的「已退出登录」提示并通知其他标签页、安全返回地址。 |
 | `frontend/components/ui/` | 官方 shadcn/ui Base UI 组件；统一语义颜色、按钮状态、表单与对话框。 |
-| `frontend/lib/api.ts`、`frontend/lib/preferences.ts` | 现有 Go API 的类型与请求（成功但内容读不出时按结果未知报错，不当作空数据）、格式化、主题与侧栏偏好。 |
+| `frontend/lib/api.ts`、`frontend/lib/preferences.ts` | 现有 Go API 的类型与请求（成功但内容读不出时按结果未知报错，不当作空数据）、格式化、主题与桌面侧栏偏好、窄屏菜单状态。 |
 | `frontend/app/globals.css` | 令牌到 Tailwind / shadcn 的映射、各页面布局、响应式与减少动态规则。 |
 | `tokens.css` | 主图库与登录页共享的颜色、字体、间距、动效、圆角和侧栏尺寸；在构建时合并进静态 CSS。 |
 | `frontend/next.config.ts`、`frontend/scripts/export.mjs` | Next.js 静态导出、生成 JavaScript / CSS 的 gzip 副本，并复制到 Go 内嵌目录 `web/`。 |
@@ -112,7 +112,7 @@
 | `frontend/tests/organize-grid.spec.ts` | 整理页网格（Chromium / WebKit / Firefox 各跑一遍）：真实尺寸的竖图封面、长名称、识别服务已配置、直接以网格打开，五种宽度下封面紧贴名称、名称 / 作者 / 模特框对齐、勾选框与识别按钮在封面两角。 |
 | `auth_test.go` | 测试登录（含无脚本表单登录、请求体上限、不从网址读账号密码）、登录后返回地址只留在本站、HTTPS 下 Cookie 带 Secure 与 HSTS、公开健康检查只给 `ok` 与时区、退出登录（只退当前设备、只清缓存、未登录可退、拒绝别的网站与 GET）、Cookie、访问保护和相关 HTTP 行为。 |
 | `two_step_test.go` | 测试 RFC 6238 官方样例、时间容差、密钥格式与拒绝启动、动态码单次使用、按 IP 锁定与解锁、旧登录失效、终端二维码逐点还原和开启确认流程。 |
-| `frontend/tests/logout.spec.ts` | 退出登录（Chromium 与 WebKit 各跑一遍）：侧栏底部位置与收起/手机布局、提示与重新登录回首页、偏好保留、返回键不回相册、真实浏览器配置下缓存的缩略图被清掉、其他标签页跟着退出、上传中先询问且选留下不退出、已过期时可退出、别的网站不能让人退出。 |
+| `frontend/tests/logout.spec.ts` | 退出登录（Chromium 与 WebKit 各跑一遍）：侧栏底部位置、收起、手机菜单与横屏布局、提示与重新登录回首页、偏好保留、返回键不回相册、真实浏览器配置下缓存的缩略图被清掉、其他标签页跟着退出、上传中先询问且选留下不退出、已过期时可退出、别的网站不能让人退出。 |
 | `frontend/tests/two-step.spec.ts` | 两步验证登录页：只用密码时不显示动态码框；开启时必填、错码提示、用过的码被拒、下一个码可用、按 IP 锁定与提示，桌面与手机截图。 |
 | `assets_test.go` | 验证导出资源的门禁边界，以及 gzip 解压内容、MIME、缓存与拒绝压缩时的回退。 |
 | `frontend/tests/album.spec.ts`、`frontend/playwright.config.ts` | Playwright 实际浏览器回归：登录、照片/相册、大图、设置表单（含大图直连：浏览器跟随 302 直接向存储取原图）、主题/品牌交互与响应式、随机壁纸卡片与复制、别的网站无 Cookie 引用壁纸、登录页背景为壁纸、成功但内容读不出的响应显示重试。 |

@@ -61,11 +61,17 @@ test("logout 01 sits at the bottom of the sidebar on desktop, collapsed and phon
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
+  await expect(button).toBeHidden();
+  await page.locator("#nav-menu").click();
   await expect(button).toBeVisible();
   const phone = (await button.boundingBox())!;
   expect(phone.y + phone.height).toBeLessThanOrEqual(844);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: resolve(output, `logout-sidebar-mobile-${browserName}.png`) });
+  await page.setViewportSize({ width: 812, height: 375 });
+  await expect(page.locator("#nav-menu")).toHaveCount(0);
+  await expect(page.locator("#sidebar-brand")).toHaveAttribute("aria-expanded", "false");
+  await expect(button).toBeInViewport({ ratio: 1 });
   await page.setViewportSize({ width: 1440, height: 1000 });
 });
 

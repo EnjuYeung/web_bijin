@@ -25,14 +25,23 @@ function paintMode(mode: Mode, timezone: string) {
 export function usePreferences(timezone: string) {
   const [mode, setMode] = useState<Mode>("auto");
   const [expanded, setExpanded] = useState(true);
+  const [mobile, setMobile] = useState(false);
   useEffect(() => {
     const saved = read("juens-theme", "auto");
     const valid = saved === "day" || saved === "night" ? saved : "auto";
     setMode(valid);
-    const open = read("juens-sidebar", matchMedia("(max-width:719px)").matches ? "collapsed" : "expanded") === "expanded";
-    setExpanded(open);
-    document.documentElement.dataset.sidebar = open ? "expanded" : "collapsed";
+    const narrow = matchMedia("(max-width:719px)");
+    const sync = () => {
+      setMobile(narrow.matches);
+      setExpanded(!narrow.matches && read("juens-sidebar", "expanded") === "expanded");
+    };
+    sync();
+    narrow.addEventListener("change", sync);
+    return () => narrow.removeEventListener("change", sync);
   }, []);
+  useEffect(() => {
+    document.documentElement.dataset.sidebar = expanded ? "expanded" : "collapsed";
+  }, [expanded]);
   useEffect(() => {
     paintMode(mode, timezone);
     if (mode !== "auto") return;
@@ -40,13 +49,10 @@ export function usePreferences(timezone: string) {
     return () => clearInterval(timer);
   }, [mode, timezone]);
   const toggleSidebar = useCallback((open?: boolean) => {
-    setExpanded(previous => {
-      const next = open ?? !previous;
-      document.documentElement.dataset.sidebar = next ? "expanded" : "collapsed";
-      write("juens-sidebar", next ? "expanded" : "collapsed");
-      return next;
-    });
-  }, []);
+    const next = open ?? !expanded;
+    setExpanded(next);
+    if (!mobile) write("juens-sidebar", next ? "expanded" : "collapsed");
+  }, [mobile, expanded]);
   const cycleMode = useCallback(() => {
     const modes: Mode[] = ["auto", "night", "day"];
     setMode(previous => {
@@ -55,5 +61,5 @@ export function usePreferences(timezone: string) {
       return next;
     });
   }, []);
-  return { mode, expanded, toggleSidebar, cycleMode };
+  return { mode, mobile, expanded, toggleSidebar, cycleMode };
 }

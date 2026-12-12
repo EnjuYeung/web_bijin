@@ -253,7 +253,10 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
         <Button variant="overlay" size="icon" className="photo-prev" id="lb-prev" disabled={selectedIndex === 0} aria-label="上一张" onClick={() => step(-1)}><ChevronLeft aria-hidden="true" /></Button>
         <img id="lb-img" src={preview.src} alt={preview.title || preview.name} onClick={() => { if (Date.now() >= touch.current.until) closePhoto(); }} />
         <Button variant="overlay" size="icon" className="photo-next" id="lb-next" disabled={selectedIndex === photos.length - 1 && paging.current.done} aria-label="下一张" onClick={() => step(1)}><ChevronRight aria-hidden="true" /></Button>
-        <p className="photo-caption">{preview.title || preview.name}</p>
+        <p className="photo-caption">
+          {selectedIndex >= 0 && <span>{selectedIndex + 1} / {total.current}</span>}
+          {preview.title || preview.name}
+        </p>
       </div>
       {infoOpen && <aside className="photo-info" id="lb-meta"><h2>照片信息</h2><dl>
         <div className="photo-album"><dt>所属相册</dt><dd><PhotoAlbumLink path={preview.name} /></dd></div>

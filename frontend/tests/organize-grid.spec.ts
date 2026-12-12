@@ -57,7 +57,7 @@ test("organize grid 01 covers sit right above their names, the boxes line up and
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/?view=organize");
     await expect(page.locator("#organize-view-grid")).toHaveAttribute("aria-pressed", "true");
-    if (width < 720 && await page.locator("#nav-scrim").isVisible()) await page.locator("#nav-scrim").click();
+    if (width < 720) await expect(page.locator("#nav-menu")).toHaveAttribute("aria-expanded", "false");
     await expect.poll(() => total).toBeGreaterThanOrEqual(4);
     await expect(page.locator(".organize-row")).toHaveCount(total);
     // Before and after every cover has loaded.

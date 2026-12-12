@@ -64,7 +64,7 @@ test("album selection opens all pages, copies original addresses, reports state 
   await page.screenshot({ path: `../output/batch-${browserName}-desktop.png` });
   await page.setViewportSize({ width: 320, height: 700 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  if (await page.locator("html").getAttribute("data-sidebar") === "expanded") await page.locator("#sidebar-brand").click();
+  await expect(page.locator("#nav-menu")).toHaveAttribute("aria-expanded", "false");
   const bounds = await page.locator(".album-select-card").first().evaluate(card => { const a = card.getBoundingClientRect(), b = card.querySelector(".album-checkbox")!.getBoundingClientRect(); return { inside: b.left >= a.left && b.right <= a.right, height: b.height }; });
   expect(bounds.inside).toBe(true); expect(bounds.height).toBeGreaterThanOrEqual(44);
   await page.screenshot({ path: `../output/batch-${browserName}-albums-mobile.png` });
@@ -346,7 +346,7 @@ test("covers mark shared albums quietly and the album filter narrows by sharing 
   await expect(page.locator(".album-share-mark")).toHaveCount(2);
 
   await page.setViewportSize({ width: 320, height: 700 });
-  if (await page.locator("html").getAttribute("data-sidebar") === "expanded") await page.locator("#sidebar-brand").click();
+  await expect(page.locator("#nav-menu")).toHaveAttribute("aria-expanded", "false");
   for (const theme of ["light", "dark"]) {
     await page.evaluate(value => { document.documentElement.dataset.theme = value; document.documentElement.classList.toggle("dark", value === "dark"); }, theme);
     await page.waitForTimeout(400); // let the side rail and colour transitions finish before the screenshot

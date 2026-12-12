@@ -221,10 +221,10 @@ test("04 brand keyboard toggle, preference persistence and white text contrast",
   for (const mode of ["night", "day"] as const) {
     await setMode(page, mode);
     await page.mouse.move(800, 50);
-    await expect.poll(() => page.locator("#s3-add").evaluate(button => getComputedStyle(button).backgroundColor)).toBe("oklch(0.51 0.18 350)");
+    await expect.poll(() => page.locator("#s3-add").evaluate(button => getComputedStyle(button).backgroundColor)).toBe("rgb(8, 116, 89)");
     await whiteButtonContrast(page);
     await page.locator("#s3-add").hover();
-    await expect.poll(() => page.locator("#s3-add").evaluate(button => getComputedStyle(button).backgroundColor)).toBe("oklch(0.46 0.18 350)");
+    await expect.poll(() => page.locator("#s3-add").evaluate(button => getComputedStyle(button).backgroundColor)).toBe("rgb(6, 94, 73)");
     await whiteButtonContrast(page);
   }
   await page.reload();
@@ -252,19 +252,26 @@ test("05 responsive layout, mobile navigation, metadata and reduced motion", asy
     await page.locator("#s3-cancel").click();
   }
   await page.setViewportSize({ width: 375, height: 812 }); await page.goto("/?view=settings&tab=storage");
-  await expect(page.locator("#sidebar-brand")).toHaveAttribute("aria-expanded", "false");
-  const margin = await page.locator(".app-main").evaluate(element => getComputedStyle(element).marginLeft);
-  await page.locator("#sidebar-brand").click();
-  await expect(page.locator("#nav-scrim")).toBeVisible();
-  expect(await page.locator(".app-main").evaluate(element => getComputedStyle(element).marginLeft)).toBe(margin);
-  await page.keyboard.press("Escape");
-  await expect(page.locator("#sidebar-brand")).toHaveAttribute("aria-expanded", "false");
+  const menu = page.locator("#nav-menu");
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".app-main")).toHaveCSS("margin-left", "0px");
+  await menu.click();
+  await expect(page.locator("#nav-drawer")).toBeVisible();
   await expect(page.locator("#sidebar-brand")).toBeFocused();
+  await expect(page.locator(".app-main")).toHaveCSS("margin-left", "0px");
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(menu).toBeFocused();
+  await menu.click();
+  await page.mouse.click(365, 120);
+  await expect(page.locator("#nav-drawer")).toBeHidden();
   await page.screenshot({ path: screenshots + "/after-settings-mobile.png", fullPage: true });
   await page.locator("#s3-add").click();
   await page.screenshot({ path: screenshots + "/after-form-mobile.png", fullPage: true });
   await page.locator("#s3-cancel").click();
+  await menu.click();
   await page.locator("#nav-photos").click();
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
   await expect(page.locator("#count")).toHaveText("58");
   await page.locator(".sheet").first().click();
   await expect(page.getByRole("dialog")).toBeVisible();

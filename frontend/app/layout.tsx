@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 };
 export const viewport: Viewport = { width: "device-width", initialScale: 1, viewportFit: "cover", colorScheme: "dark light" };
 
-const preferenceScript = `try{const h=document.documentElement,m=localStorage.getItem('juens-theme')||'auto';h.dataset.mode=m;h.dataset.theme=m==='night'?'dark':m==='day'?'light':localStorage.getItem('juens-theme-auto')||(new Date().getHours()>=6&&new Date().getHours()<18?'light':'dark');h.classList.toggle('dark',h.dataset.theme==='dark');h.dataset.sidebar=localStorage.getItem('juens-sidebar')||(matchMedia('(max-width:719px)').matches?'collapsed':'expanded')}catch(e){}`;
+const preferenceScript = `try{const h=document.documentElement,m=localStorage.getItem('juens-theme')||'auto';h.dataset.mode=m;h.dataset.theme=m==='night'?'dark':m==='day'?'light':localStorage.getItem('juens-theme-auto')||(new Date().getHours()>=6&&new Date().getHours()<18?'light':'dark');h.classList.toggle('dark',h.dataset.theme==='dark');h.dataset.sidebar=matchMedia('(max-width:719px)').matches?'collapsed':localStorage.getItem('juens-sidebar')||'expanded'}catch(e){}`;
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return <html lang="zh-CN" data-theme="light" data-mode="auto" suppressHydrationWarning>

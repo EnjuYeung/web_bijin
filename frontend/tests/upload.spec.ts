@@ -160,7 +160,7 @@ test("upload 06 both themes stay usable on narrow and wide screens", async ({ pa
   await page.locator("#upload-file-input").setInputFiles({ name: "很长的中文文件名称需要完整显示而且不能撑破手机屏幕的图片.jpg", mimeType: "image/jpeg", buffer });
   for (const width of [320, 375, 414, 768, 1440]) {
     await page.setViewportSize({ width, height: 900 });
-    if (width < 720 && await page.locator("#nav-scrim").isVisible()) await page.locator("#nav-scrim").click();
+    if (width < 720) await expect(page.locator("#nav-menu")).toHaveAttribute("aria-expanded", "false");
     for (const mode of ["day", "night"]) {
       for (let i = 0; i < 3 && await page.locator("html").getAttribute("data-mode") !== mode; i++) await page.locator("#theme-btn").click();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
