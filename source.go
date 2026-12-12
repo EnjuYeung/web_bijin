@@ -412,7 +412,7 @@ func (s *s3PhotoSource) newClient(region string) (*minio.Client, error) {
 		Secure:       s.secure,
 		Region:       region,
 		BucketLookup: s.bucketLookup(),
-		Transport:    transport,
+		Transport:    countingTransport{transport},
 		MaxRetries:   2,
 	})
 	if err != nil {

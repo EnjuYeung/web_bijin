@@ -79,6 +79,7 @@ type decoded struct {
 // Caller holds a spool slot. Spooling to disk keeps remote I/O errors
 // separate from invalid image bytes without retaining whole originals.
 func (t *thumbCache) readVersion(ctx context.Context, object sourceObject) (file *os.File, resultErr error) {
+	defer traceOf(ctx).fetched(time.Now())
 	ctx, cancel := context.WithTimeout(ctx, imageReadTimeout)
 	defer cancel()
 	if err := os.MkdirAll(t.dir, 0o755); err != nil {

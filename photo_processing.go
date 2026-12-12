@@ -7,6 +7,7 @@ import (
 	"image"
 	"os"
 	"sync"
+	"time"
 )
 
 // photoResult describes this attempt's version, never a previous usable photo.
@@ -98,7 +99,9 @@ func (p *photoProcessor) ApplyListed(ctx context.Context, object sourceObject) p
 // SyncKey resolves the current source state inside the photo lock, including
 // deletion. It never trusts the version or operation in a notification.
 func (p *photoProcessor) SyncKey(ctx context.Context, key string) photoResult {
+	waiting := time.Now()
 	unlock, err := p.lock(ctx, key)
+	traceOf(ctx).waited(waiting)
 	if err != nil {
 		return processingFailure("", err)
 	}
@@ -107,7 +110,7 @@ func (p *photoProcessor) SyncKey(ctx context.Context, key string) photoResult {
 }
 
 func (p *photoProcessor) sync(ctx context.Context, key string, wallpapers bool) photoResult {
-	object, err := p.sources.Stat(ctx, key)
+	object, err := p.stat(ctx, key)
 	if isNotFound(err) {
 		existing, ok, lookupErr := p.store.getBySourceKey(key)
 		if lookupErr != nil {
@@ -117,6 +120,7 @@ func (p *photoProcessor) sync(ctx context.Context, key string, wallpapers bool) 
 			if err := p.remove(existing); err != nil {
 				return processingFailure("", err)
 			}
+			traceOf(ctx).inAlbum()
 		}
 		return photoResult{Missing: true}
 	}
@@ -126,8 +130,14 @@ func (p *photoProcessor) sync(ctx context.Context, key string, wallpapers bool) 
 	return p.process(ctx, object, wallpapers, false)
 }
 
+// stat reads a source's current version; a traced event counts the time.
+func (p *photoProcessor) stat(ctx context.Context, key string) (sourceObject, error) {
+	defer traceOf(ctx).fetched(time.Now())
+	return p.sources.Stat(ctx, key)
+}
+
 func (p *photoProcessor) validate(ctx context.Context, object sourceObject) error {
-	current, err := p.sources.Stat(ctx, object.Key)
+	current, err := p.stat(ctx, object.Key)
 	if err != nil {
 		return err
 	}
@@ -166,9 +176,11 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, wallp
 			return result
 		}
 	}
+	waiting := time.Now()
 	if err := p.thumbs.spool.Acquire(ctx, 1); err != nil {
 		return fail(err)
 	}
+	traceOf(ctx).waited(waiting)
 	defer p.thumbs.spool.Release(1)
 	if err := p.validate(ctx, object); err != nil {
 		return fail(err)
@@ -194,9 +206,11 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, wallp
 			if exclusive {
 				slots = int64(p.workers)
 			}
+			waiting := time.Now()
 			if err := p.thumbs.generation.Acquire(ctx, slots); err != nil {
 				return fail(err)
 			}
+			traceOf(ctx).waited(waiting)
 			defer p.thumbs.generation.Release(slots)
 			if err := p.validate(ctx, object); err != nil {
 				return fail(err)
@@ -256,6 +270,7 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, wallp
 		if _, err := p.store.upsert(target); err != nil {
 			return fail(err)
 		}
+		traceOf(ctx).inAlbum()
 		p.thumbs.removeOld(target, existing)
 	} else {
 		target = existing
@@ -270,6 +285,7 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, wallp
 		if err := p.saveWallpapers(ctx, target, d.img); err != nil {
 			return fail(err)
 		}
+		traceOf(ctx).wallpapersSaved()
 		result.WallpapersReady = true
 	}
 	return result
@@ -348,7 +364,7 @@ func (p *photoProcessor) RemoveIfUnchanged(ctx context.Context, expected photo) 
 	if current.ID != expected.ID || current.SourceVersion != expected.SourceVersion {
 		return false, nil
 	}
-	_, err = p.sources.Stat(ctx, current.sourceKey())
+	_, err = p.stat(ctx, current.sourceKey())
 	if err == nil {
 		return false, nil
 	}

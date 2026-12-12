@@ -39,8 +39,10 @@ type eventHub struct {
 	scanner *scanner
 	retry   time.Duration
 
-	mu      sync.Mutex
-	pending map[string]bool // key being synced -> notified again meanwhile
+	mu sync.Mutex
+	// pending holds the keys being synced. A non-zero time is the first
+	// notification that arrived meanwhile and needs one more pass.
+	pending map[string]time.Time
 	wg      sync.WaitGroup
 }
 
@@ -48,7 +50,7 @@ func newEventHub(ctx context.Context, token string, sc *scanner) *eventHub {
 	sc.mu.Lock()
 	sc.events.Enabled = true
 	sc.mu.Unlock()
-	return &eventHub{ctx: ctx, token: token, scanner: sc, retry: 15 * time.Second, pending: map[string]bool{}}
+	return &eventHub{ctx: ctx, token: token, scanner: sc, retry: 15 * time.Second, pending: map[string]time.Time{}}
 }
 
 func (h *eventHub) handler() http.Handler {
@@ -110,53 +112,59 @@ func (h *eventHub) receive(w http.ResponseWriter, r *http.Request) {
 // schedule syncs one key in the background. Events for a key that is being
 // synced fold into one more pass after the current one.
 func (h *eventHub) schedule(t eventTarget) {
+	noticed := time.Now()
 	h.mu.Lock()
-	if _, busy := h.pending[t.key]; busy {
-		h.pending[t.key] = true
+	if again, busy := h.pending[t.key]; busy {
+		if again.IsZero() {
+			h.pending[t.key] = noticed
+		}
 		h.mu.Unlock()
 		return
 	}
-	h.pending[t.key] = false
+	h.pending[t.key] = time.Time{}
 	h.mu.Unlock()
 	h.wg.Add(1)
 	go func() {
 		defer h.wg.Done()
 		for {
-			h.sync(t)
+			h.sync(t, noticed)
 			h.mu.Lock()
 			again := h.pending[t.key]
-			if again {
-				h.pending[t.key] = false
+			if !again.IsZero() {
+				h.pending[t.key] = time.Time{}
 			} else {
 				delete(h.pending, t.key)
 			}
 			h.mu.Unlock()
-			if !again {
+			if again.IsZero() {
 				return
 			}
+			noticed = again
 		}
 	}()
 }
 
 // sync retries temporary failures twice before leaving them to the next scan.
-func (h *eventHub) sync(t eventTarget) {
+// Each attempt logs where its time went, see syncTrace.
+func (h *eventHub) sync(t eventTarget, noticed time.Time) {
 	for attempt := 1; ; attempt++ {
-		start := time.Now()
-		result := h.scanner.photos.SyncKey(h.ctx, t.key)
+		trace := &syncTrace{noticed: noticed, start: time.Now()}
+		result := h.scanner.photos.SyncKey(withSyncTrace(h.ctx, trace), t.key)
 		err := result.Err
+		line := append([]any{"source", t.source, "path", t.rel}, trace.attrs()...)
 		switch {
 		case err == nil:
-			slog.Info("storage event", "source", t.source, "path", t.rel, "ms", time.Since(start).Milliseconds())
+			slog.Info("storage event", line...)
 			h.setErr(nil)
 			return
 		case h.ctx.Err() != nil:
 			return
 		case !result.Retryable:
 			// Recorded as unreadable; only a new version is tried again.
-			slog.Warn("storage event", "source", t.source, "path", t.rel, "err", err)
+			slog.Warn("storage event", append(line, "err", err)...)
 			return
 		case attempt == 3:
-			slog.Warn("storage event left for the next scan", "source", t.source, "path", t.rel, "err", err)
+			slog.Warn("storage event left for the next scan", append(line, "err", err)...)
 			h.setErr(err)
 			return
 		}

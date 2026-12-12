@@ -208,6 +208,8 @@ docker compose restart
 docker compose logs -f
 ```
 
+上传通知每处理一次记一行 `storage event`：`album_ms` 是从收到通知到照片出现在相册，`wallpaper_ms` 到壁纸生成完，`wait_ms` 是排队等处理名额的时间。各字段含义见 `ARCHITECTURE.md`「扫描、通知与缩略图」。
+
 ## 停止
 
 ```bash
