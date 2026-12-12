@@ -533,3 +533,47 @@ func TestQueryOrderEvictionRebuildsSameCursor(t *testing.T) {
 		t.Fatal("order cache unbounded")
 	}
 }
+
+// Opening or stopping a share changes only the shared view. The full gallery
+// keeps its index and so its random order: a page open elsewhere is not
+// reshuffled by sharing a photo.
+func TestShareChangesOnlySharedIndex(t *testing.T) {
+	st := queryStore(t)
+	var photos []photo
+	for i := 0; i < 5; i++ {
+		photos = append(photos, queryPhoto(t, st, fmt.Sprintf("a/%d.jpg", i), int64(i)))
+	}
+	full, err := st.photoIndex()
+	if err != nil || len(full.ids) != 5 || full.shared || len(full.albums["a"]) != 5 {
+		t.Fatalf("full index: %+v %v", full, err)
+	}
+	before, err := st.sharedPhotoIndex()
+	if err != nil || len(before.ids) != 0 || !before.shared {
+		t.Fatalf("shared index before sharing: %+v %v", before, err)
+	}
+	unchangedFull := func(step string) {
+		t.Helper()
+		again, err := st.photoIndex()
+		if err != nil || again != full || again.snapshot != full.snapshot {
+			t.Fatalf("%s rebuilt the full index (snapshot %d -> %d, err %v)", step, full.snapshot, again.snapshot, err)
+		}
+	}
+	p := photos[2]
+	if _, err := st.saveShare(p, 0, photoShare{Token: "token", SourceKey: p.sourceKey(), SourceVersion: p.SourceVersion,
+		Scope: "local", Digest: "digest", MIME: "image/jpeg", Extension: "jpg", Size: p.Size}); err != nil {
+		t.Fatal(err)
+	}
+	unchangedFull("sharing")
+	shared, err := st.sharedPhotoIndex()
+	if err != nil || shared == before || shared.snapshot == before.snapshot || !shared.shared ||
+		!reflect.DeepEqual(shared.ids, []int64{p.ID}) || !reflect.DeepEqual(shared.albums, map[string][]int64{"a": {p.ID}}) {
+		t.Fatalf("shared index after sharing: %+v %v", shared, err)
+	}
+	if _, err := st.stopShare(p.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	unchangedFull("stopping the share")
+	if stopped, err := st.sharedPhotoIndex(); err != nil || stopped == shared || len(stopped.ids) != 0 {
+		t.Fatalf("shared index after stopping: %+v %v", stopped, err)
+	}
+}

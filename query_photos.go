@@ -80,44 +80,36 @@ type photoIndex struct {
 
 func (s *store) photoIndex() (*photoIndex, error) {
 	return s.cache.index.get(&s.cache.indexRevision, func(uint64) (*photoIndex, error) {
-		rows, err := s.db.Query("SELECT id, album_path FROM photos WHERE " + visiblePhotos)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		index := &photoIndex{snapshot: s.cache.index.builds.Load(), albums: make(map[string][]int64)}
-		for rows.Next() {
-			var id int64
-			var album string
-			if err := rows.Scan(&id, &album); err != nil {
-				return nil, err
-			}
-			index.ids = append(index.ids, id)
-			index.albums[album] = append(index.albums[album], id)
-		}
-		return index, rows.Err()
+		return s.readPhotoIndex(visiblePhotos, s.cache.index.builds.Load(), false)
 	})
 }
 
+// sharedPhotoIndex follows every share change. The full index above does not,
+// so opening or stopping a share never reshuffles the whole gallery.
 func (s *store) sharedPhotoIndex() (*photoIndex, error) {
 	return s.cache.sharedIndex.get(&s.cache.shareRevision, func(snapshot uint64) (*photoIndex, error) {
-		rows, err := s.db.Query("SELECT id, album_path FROM photos WHERE " + visiblePhotos + " AND " + sharedPhotos)
-		if err != nil {
+		return s.readPhotoIndex(visiblePhotos+" AND "+sharedPhotos, snapshot, true)
+	})
+}
+
+// readPhotoIndex reads the IDs of the photos matching where, grouped by album.
+func (s *store) readPhotoIndex(where string, snapshot uint64, shared bool) (*photoIndex, error) {
+	rows, err := s.db.Query("SELECT id, album_path FROM photos WHERE " + where)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	index := &photoIndex{snapshot: snapshot, shared: shared, albums: make(map[string][]int64)}
+	for rows.Next() {
+		var id int64
+		var album string
+		if err := rows.Scan(&id, &album); err != nil {
 			return nil, err
 		}
-		defer rows.Close()
-		index := &photoIndex{snapshot: snapshot, shared: true, albums: make(map[string][]int64)}
-		for rows.Next() {
-			var id int64
-			var album string
-			if err := rows.Scan(&id, &album); err != nil {
-				return nil, err
-			}
-			index.ids = append(index.ids, id)
-			index.albums[album] = append(index.albums[album], id)
-		}
-		return index, rows.Err()
-	})
+		index.ids = append(index.ids, id)
+		index.albums[album] = append(index.albums[album], id)
+	}
+	return index, rows.Err()
 }
 
 type rankedPhoto struct {
