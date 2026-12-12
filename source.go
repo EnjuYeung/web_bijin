@@ -135,6 +135,12 @@ func (s *sourceSet) useStorages(list []s3Config) {
 
 var errSourceNotConfigured = errors.New("photo source is not configured")
 
+// errSourceUnconfirmed: the storage said an object is not there but could not
+// prove it, for example a missing bucket or a failed listing. It is not
+// isNotFound: the photo, its files and its share permits stay, and the read
+// is retried later.
+var errSourceUnconfirmed = errors.New("storage could not confirm the object is gone")
+
 func (s *sourceSet) resolve(key string) (photoSource, string, error) {
 	owner := keyOwner(key)
 	if owner == localSourceID {
@@ -323,6 +329,13 @@ func (s *localPhotoSource) Stat(ctx context.Context, rel string) (sourceObject, 
 	}
 	info, err := os.Stat(full)
 	if err != nil {
+		// A file is only gone while its folder is still there: an unmounted
+		// photo folder says nothing about the photos in it.
+		if errors.Is(err, os.ErrNotExist) {
+			if root, rootErr := os.Stat(s.root); rootErr != nil || !root.IsDir() {
+				return sourceObject{}, fmt.Errorf("%w: photo folder unavailable", errSourceUnconfirmed)
+			}
+		}
 		return sourceObject{}, err
 	}
 	if !info.Mode().IsRegular() {
@@ -523,14 +536,44 @@ func (s *s3PhotoSource) Stat(ctx context.Context, rel string) (sourceObject, err
 	}
 	info, err := client.StatObject(ctx, s.cfg.Bucket, key, minio.StatObjectOptions{})
 	if err != nil {
-		return sourceObject{}, err
+		return sourceObject{}, s.confirmMissing(ctx, client, key, err)
 	}
 	return s3Object(rel, info.ETag, info.Size, info.LastModified), nil
 }
 
+// confirmMissing checks a "not found" from a HEAD request. That answer has no
+// body, so the client reports every 404 as NoSuchKey, a missing bucket too.
+// Only a listing that succeeds and lacks the exact key confirms the object is
+// gone; otherwise the error becomes errSourceUnconfirmed. Other errors pass.
+func (s *s3PhotoSource) confirmMissing(ctx context.Context, client *minio.Client, key string, statErr error) error {
+	if !isNotFound(statErr) {
+		return statErr
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Keys come back in order and the key itself sorts before any longer key
+	// with it as prefix, so the first entry settles it.
+	for object := range client.ListObjects(ctx, s.cfg.Bucket, minio.ListObjectsOptions{Prefix: key, MaxKeys: 1, UseV1: s.cfg.ListV1}) {
+		if object.Err != nil {
+			return fmt.Errorf("%w: %v", errSourceUnconfirmed, object.Err)
+		}
+		if object.Key == key {
+			return fmt.Errorf("%w: listed although HEAD found nothing", errSourceUnconfirmed)
+		}
+		break
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return statErr
+}
+
+// isNotFound reports an object confirmed absent. A missing bucket is a storage
+// fault, not a missing photo.
 func isNotFound(err error) bool {
 	var resp minio.ErrorResponse
-	return errors.Is(err, os.ErrNotExist) || errors.As(err, &resp) && (resp.StatusCode == http.StatusNotFound || resp.Code == "NoSuchKey")
+	return errors.Is(err, os.ErrNotExist) || errors.As(err, &resp) && resp.Code != minio.NoSuchBucket &&
+		(resp.StatusCode == http.StatusNotFound || resp.Code == minio.NoSuchKey)
 }
 
 // publicClient signs URLs for browsers: presigned originals and uploads. It

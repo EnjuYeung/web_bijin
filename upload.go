@@ -442,7 +442,8 @@ func (a *uploadAPI) verifySaved(ctx context.Context, t *uploadTask) (string, err
 	key, _ := t.src.objectKey(t.Path)
 	object, err := client.StatObject(ctx, t.src.cfg.Bucket, key, minio.StatObjectOptions{})
 	if err != nil {
-		if isNotFound(err) {
+		// "absent" lets the browser upload again, so it needs a confirmed answer.
+		if err = t.src.confirmMissing(ctx, client, key, err); isNotFound(err) {
 			return "absent", nil
 		}
 		return "", err
