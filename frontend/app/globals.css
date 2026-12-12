@@ -238,6 +238,8 @@ html[data-sidebar="collapsed"] .nav-item { justify-content: center; padding: 0; 
 .photo-info dl { display: flex; flex-direction: column; gap: 1.25rem; }
 .photo-info dt { color: var(--color-muted); font-size: var(--text-xs); margin-bottom: .25rem; }
 .photo-info dd { overflow-wrap: anywhere; font-size: var(--text-sm); }
+.photo-album a { display: inline-flex; align-items: center; min-width: var(--control-size); min-height: var(--control-size); max-width: 100%; margin-block: -.5rem; text-decoration: underline; text-decoration-color: var(--color-accent); text-underline-offset: .25em; }
+.photo-album a:hover, .photo-album a:focus-visible { text-decoration-thickness: 2px; }
 
 /* The login keeps its full photo background and quiet wordmark. */
 .gate-page { display: flex; align-items: flex-end; min-height: 100svh; padding: max(3rem, env(safe-area-inset-top)) 6vw max(3rem, env(safe-area-inset-bottom)); background: linear-gradient(90deg, var(--color-login-scrim), var(--color-login-scrim-soft)), url('/api/login-bg?orient=land') center/cover no-repeat; }
@@ -288,6 +290,7 @@ html[data-sidebar="collapsed"] .nav-item { justify-content: center; padding: 0; 
   .photo-info { position: absolute; inset: auto 0 0; width: 100%; max-height: min(55dvh, 24rem); padding: 1.25rem 1.5rem max(1.25rem, env(safe-area-inset-bottom)); border-left: 0; border-top: 1px solid var(--color-divider); }
   .photo-info h2 { margin-bottom: 1rem; }
   .photo-info dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+  .photo-info .photo-album { grid-column: 1 / -1; }
   .gate-page { padding: max(2rem, env(safe-area-inset-top)) 1.5rem max(2rem, env(safe-area-inset-bottom)); background-image: linear-gradient(0deg, var(--color-login-scrim), var(--color-login-scrim-soft)), url('/api/login-bg?orient=port'); }
   .gate { max-width: 24rem; }
 }

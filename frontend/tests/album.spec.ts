@@ -121,6 +121,7 @@ test("02 photos, virtual scrolling, lightbox and folder albums", async ({ page }
   await page.locator(".sheet").click();
   await expect(page.locator("#lb-next")).toBeDisabled();
   await expect(page.locator("#lb-prev")).toBeDisabled();
+  await expect(page.getByRole("link", { name: "子目录", exact: true })).toHaveAttribute("href", "/?album=" + encodeURIComponent("子目录"));
   await page.locator("#lb-img").click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.locator("#album-back").click();
@@ -276,6 +277,28 @@ test("05 responsive layout, mobile navigation, metadata and reduced motion", asy
   await page.screenshot({ path: screenshots + "/after-gallery-mobile.png" });
   await page.setViewportSize({ width: 812, height: 375 });
   await page.goto("/?view=settings&tab=storage"); await expect(page.locator("#s3-add")).toBeVisible(); await noOverflow(page);
+});
+
+test("photo information follows the current album across the gallery and mobile view", async ({ page }) => {
+  const response = await page.request.get("/api/photos?album=.&limit=1");
+  const root = (await response.json()).photos[0];
+  await page.goto("/#p/" + root.id);
+  const album = page.locator("#lb-meta .photo-album");
+  await expect(album.locator("dt")).toHaveText("所属相册");
+  await album.getByRole("link", { name: "根目录" }).click();
+  await expect(page).toHaveURL(/\?album=\.$/);
+  await expect(page.locator("#page-title")).toHaveText("根目录");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto("/?album=batch");
+  await page.locator(".sheet").first().click();
+  await page.locator("#lb-meta-toggle").click();
+  await noOverflow(page);
+  await album.getByRole("link", { name: "batch" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page).toHaveURL(/\?album=batch$/);
+  await expect(page.locator("#page-title")).toHaveText("batch");
 });
 
 test("06 mobile photo bookmarks, browser back and touch swipe", async ({ page }) => {

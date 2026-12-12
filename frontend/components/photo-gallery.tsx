@@ -16,6 +16,13 @@ import { onSharingChanged } from "@/lib/sharing";
 
 function photoHash() { const match = /^#p\/(\d+)$/.exec(location.hash); return match ? Number(match[1]) : null; }
 
+function PhotoAlbumLink({ path }: { path: string }) {
+  const folders = path.split("/").slice(0, -1);
+  const id = folders.join("/") || ".";
+  const name = folders.at(-1) || "根目录";
+  return <a href={"/?album=" + encodeURIComponent(id)} title={id === "." ? name : id}>{name}</a>;
+}
+
 export function PhotoGallery({ album, sharing, onCount, onTitle }: { album: string | null; sharing: boolean; onCount: (total: number) => void; onTitle: (title: string) => void }) {
   const [sharingRevision, setSharingRevision] = useState(0);
   // Only an album page with 管理分享 open can show shared photos alone. This
@@ -249,6 +256,7 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
         <p className="photo-caption">{preview.title || preview.name}</p>
       </div>
       {infoOpen && <aside className="photo-info" id="lb-meta"><h2>照片信息</h2><dl>
+        <div className="photo-album"><dt>所属相册</dt><dd><PhotoAlbumLink path={preview.name} /></dd></div>
         <div><dt>文件名</dt><dd>{preview.title || preview.name}</dd></div><div><dt>文件日期</dt><dd>{photoDate(preview)}</dd></div>
         <div><dt>格式</dt><dd>{preview.format}</dd></div><div><dt>文件大小</dt><dd>{humanSize(preview.size)}</dd></div>
         <div><dt>分辨率</dt><dd>{preview.w} × {preview.h}</dd></div><div><dt>像素</dt><dd>{(preview.w * preview.h).toLocaleString("zh-CN")}</dd></div>
