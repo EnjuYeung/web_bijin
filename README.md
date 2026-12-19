@@ -25,7 +25,7 @@ xhosts 的 `jan` 使用 `deploy/rustfs-bijin-cors.conf` 和 `deploy/rustfs-bijin
 
 ### 自动清理和维护命令
 
-缩略图和壁纸不再被任何照片使用满 24 小时后，由每天一次的清理自动删除，不需要设置。清理只涉及 `DATA_DIR/objects` 里的成品，不会动对象存储里的原图。日志里对应 `derivative GC removed=<数量>`。
+缩略图和壁纸不再被任何照片使用满 24 小时后，由每天一次的清理自动删除，不需要设置。2026-12-19 以前生成的旧格式文件（`DATA_DIR/thumbs`、`DATA_DIR/wallpapers`）在照片被删除或替换后，也由同一次清理删除。对象存储里的原图不会动。日志里对应 `derivative GC removed=<数量>`。
 
 下面的命令平时用不到。同一数据目录一次只允许运行一个 Bijin 进程，执行前先 `docker compose stop` 并备份数据库：
 

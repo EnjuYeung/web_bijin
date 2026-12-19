@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -126,6 +127,53 @@ func TestDailyCleanupDeletesOnlyUnusedFiles(t *testing.T) {
 	check("still in use", kept, true)
 	if n := service.snapshot().Collected - before; n != 2 {
 		t.Fatalf("counted %d deleted files, want 2", n)
+	}
+}
+
+// Files of the old format go with their photo or its old content; those of a
+// current photo and names the album never wrote stay.
+func TestDailyCleanupDeletesOldFormatFiles(t *testing.T) {
+	h := newShareHarness(t, map[string][]byte{
+		"gone.jpg": gradientJPEG(1200, 700, color.RGBA{30, 60, 90, 255}),
+		"kept.jpg": gradientJPEG(900, 600, color.RGBA{200, 40, 10, 255}),
+	})
+	gone, kept := h.photo(t, "gone.jpg"), h.photo(t, "kept.jpg")
+	replaced := kept
+	replaced.SourceVersion = "before"
+	wall := func(p photo, profile string) string { return filepath.Join(h.thumbs.wallDir, wallFile(p, profile)) }
+	unused := []string{h.thumbs.path(gone), wall(gone, "desktop-3840"), h.thumbs.path(replaced), wall(replaced, "mobile-1440")}
+	used := []string{h.thumbs.path(kept), wall(kept, "desktop-3840"), filepath.Join(h.thumbs.dir, "note.jpg"),
+		filepath.Join(h.thumbs.wallDir, filepath.Base(h.thumbs.path(gone))+".bak")}
+	for _, path := range append(append([]string(nil), unused...), used...) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.st.deleteByID(gone.ID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, now := context.Background(), time.Now()
+	if n, err := h.thumbs.collectUnused(ctx, h.st, now, true); err != nil || n != len(unused) {
+		t.Fatalf("counted %d files, %v; want %d", n, err, len(unused))
+	}
+	for _, path := range unused {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("counting removed a file: %v", err)
+		}
+	}
+	h.sc.photos.cleanDerivatives(ctx, now)
+	for _, path := range unused {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s is still there: %v", filepath.Base(path), err)
+		}
+	}
+	for _, path := range used {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("removed a file it must keep: %v", err)
+		}
 	}
 }
 

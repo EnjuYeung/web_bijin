@@ -261,7 +261,7 @@ func runImageMaintenance(ctx context.Context, command string) error {
 	case "migrate-images":
 		return migrateLegacyImages(ctx, st, files)
 	case "gc-images-dry-run":
-		n, err := files.files.collect(ctx, st, time.Now(), true)
+		n, err := files.collectUnused(ctx, st, time.Now(), true)
 		slog.Info("derivative GC dry run", "eligible", n)
 		return err
 	case "export-legacy-images":
