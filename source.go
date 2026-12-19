@@ -5,15 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,12 +21,14 @@ import (
 )
 
 type sourceObject struct {
-	Key     string
-	RelPath string
-	Size    int64
-	Mtime   time.Time
-	Version string
-	ETag    string // source metadata for conditional S3 reads; not persisted
+	Key       string
+	RelPath   string
+	Size      int64
+	Mtime     time.Time
+	Version   string
+	ETag      string // source metadata for conditional S3 reads; not persisted
+	VersionID string
+	MIME      string
 }
 
 type readSeekCloser interface {
@@ -78,8 +77,8 @@ type namedSource struct {
 	config s3Config
 }
 
-// sourceSet is the local directory plus the storages configured on the
-// settings page. Storages can be replaced while the app is running.
+// sourceSet contains the configured S3 storages. Scans take a snapshot of the
+// set while settings can replace its entries.
 type sourceSet struct {
 	local   photoSource
 	mu      sync.RWMutex
@@ -94,7 +93,9 @@ func (s *sourceSet) all() []namedSource {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]namedSource, 0, len(s.remotes)+1)
-	out = append(out, namedSource{ID: localSourceID, Name: "本地图库", Src: s.local})
+	if s.local != nil {
+		out = append(out, namedSource{ID: localSourceID, Src: s.local})
+	}
 	return append(out, s.remotes...)
 }
 
@@ -144,6 +145,9 @@ var errSourceUnconfirmed = errors.New("storage could not confirm the object is g
 func (s *sourceSet) resolve(key string) (photoSource, string, error) {
 	owner := keyOwner(key)
 	if owner == localSourceID {
+		if s.local == nil {
+			return nil, "", errSourceNotConfigured
+		}
 		return s.local, key, nil
 	}
 	s.mu.RLock()
@@ -190,31 +194,6 @@ func (s *sourceSet) OpenVersion(ctx context.Context, object sourceObject) (readS
 	return source.Open(ctx, rel)
 }
 
-// originalLink returns a presigned browser URL for an original when the
-// photo's storage allows direct originals; ok is false otherwise.
-func (s *sourceSet) originalLink(ctx context.Context, key, version string) (link string, ok bool, err error) {
-	owner := keyOwner(key)
-	if owner == localSourceID {
-		return "", false, nil
-	}
-	s.mu.RLock()
-	var src *s3PhotoSource
-	var prefix string
-	for _, r := range s.remotes {
-		if r.ID == owner {
-			src, _ = r.Src.(*s3PhotoSource)
-			prefix = r.Prefix
-			break
-		}
-	}
-	s.mu.RUnlock()
-	if src == nil || !src.cfg.DirectOriginal {
-		return "", false, nil
-	}
-	link, err = src.Presign(ctx, strings.TrimPrefix(key, prefix), version)
-	return link, err == nil, err
-}
-
 // eventTarget is one storage key named by a storage notification.
 type eventTarget struct {
 	source string
@@ -255,111 +234,6 @@ func (b brokenSource) Open(context.Context, string) (readSeekCloser, error) {
 	return nil, b.err
 }
 
-type localPhotoSource struct {
-	root string
-}
-
-func (s *localPhotoSource) Walk(ctx context.Context, visit func(sourceObject) error) error {
-	st, err := os.Stat(s.root)
-	if err != nil {
-		return fmt.Errorf("photos dir: %w", err)
-	}
-	if !st.IsDir() {
-		return fmt.Errorf("photos dir is not a directory: %s", s.root)
-	}
-	return filepath.WalkDir(s.root, func(filePath string, d fs.DirEntry, walkErr error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if walkErr != nil {
-			return walkErr
-		}
-		name := d.Name()
-		if name != "." && strings.HasPrefix(name, ".") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() || !isImageName(name) {
-			return nil
-		}
-		rel, err := filepath.Rel(s.root, filePath)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if hiddenRel(rel) {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		return visit(sourceObject{
-			Key:     rel,
-			RelPath: rel,
-			Size:    info.Size(),
-			Mtime:   info.ModTime(),
-			Version: fmt.Sprintf("local:%d:%d", info.Size(), info.ModTime().UnixNano()),
-		})
-	})
-}
-
-func (s *localPhotoSource) Open(_ context.Context, rel string) (readSeekCloser, error) {
-	full, err := safeRelPath(s.root, filepath.FromSlash(rel))
-	if err != nil {
-		return nil, err
-	}
-	return os.Open(full)
-}
-
-func localObject(rel string, info os.FileInfo) sourceObject {
-	return sourceObject{Key: rel, RelPath: rel, Size: info.Size(), Mtime: info.ModTime(),
-		Version: fmt.Sprintf("local:%d:%d", info.Size(), info.ModTime().UnixNano())}
-}
-
-func (s *localPhotoSource) Stat(ctx context.Context, rel string) (sourceObject, error) {
-	if err := ctx.Err(); err != nil {
-		return sourceObject{}, err
-	}
-	full, err := safeRelPath(s.root, filepath.FromSlash(rel))
-	if err != nil {
-		return sourceObject{}, err
-	}
-	info, err := os.Stat(full)
-	if err != nil {
-		// A file is only gone while its folder is still there: an unmounted
-		// photo folder says nothing about the photos in it.
-		if errors.Is(err, os.ErrNotExist) {
-			if root, rootErr := os.Stat(s.root); rootErr != nil || !root.IsDir() {
-				return sourceObject{}, fmt.Errorf("%w: photo folder unavailable", errSourceUnconfirmed)
-			}
-		}
-		return sourceObject{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return sourceObject{}, fmt.Errorf("photo is not a regular file")
-	}
-	return localObject(rel, info), nil
-}
-
-func (s *localPhotoSource) OpenVersion(ctx context.Context, object sourceObject) (readSeekCloser, error) {
-	file, err := s.Open(ctx, object.RelPath)
-	if err != nil {
-		return nil, err
-	}
-	info, err := file.(*os.File).Stat()
-	if err == nil && localObject(object.RelPath, info).Version != object.Version {
-		err = errSourceChanged
-	}
-	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	return file, nil
-}
-
 // s3PhotoSource reads one bucket/prefix of any S3-compatible service.
 type s3PhotoSource struct {
 	cfg    s3Config
@@ -371,19 +245,7 @@ type s3PhotoSource struct {
 	client    *minio.Client
 	region    string
 	presigner *minio.Client // public endpoint; signing needs no request
-	links     map[string]presignedLink
-}
-
-// A presigned original is valid for presignTTL and handed out again for
-// presignReuse, so reopening a photo hits the browser cache.
-const (
-	presignTTL   = 24 * time.Hour
-	presignReuse = 12 * time.Hour
-)
-
-type presignedLink struct {
-	url     string
-	expires time.Time
+	links     map[originalKey]presignedLink
 }
 
 func newS3PhotoSource(c s3Config) (*s3PhotoSource, error) {
@@ -538,7 +400,12 @@ func (s *s3PhotoSource) Stat(ctx context.Context, rel string) (sourceObject, err
 	if err != nil {
 		return sourceObject{}, s.confirmMissing(ctx, client, key, err)
 	}
-	return s3Object(rel, info.ETag, info.Size, info.LastModified), nil
+	object := s3Object(rel, info.ETag, info.Size, info.LastModified)
+	if info.VersionID != "null" {
+		object.VersionID = info.VersionID
+	}
+	object.MIME = strings.ToLower(strings.TrimSpace(strings.SplitN(info.ContentType, ";", 2)[0]))
+	return object, nil
 }
 
 // confirmMissing checks a "not found" from a HEAD request. That answer has no
@@ -595,56 +462,15 @@ func (s *s3PhotoSource) publicClient(ctx context.Context) (*minio.Client, error)
 	return s.presigner, nil
 }
 
-// Presign returns a browser URL for the original of one object version. The
-// same URL is reused for presignReuse, and the response tells the browser to
-// keep it that long; a new version gets a new URL, so nothing stale is shown.
-func (s *s3PhotoSource) Presign(ctx context.Context, rel, version string) (string, error) {
-	key, err := s.objectKey(rel)
-	if err != nil {
-		return "", err
-	}
-	presigner, err := s.publicClient(ctx)
-	if err != nil {
-		return "", err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	id := rel + "\n" + version
-	if l, ok := s.links[id]; ok && l.expires.Sub(now) > presignTTL-presignReuse {
-		return l.url, nil
-	}
-	params := url.Values{"response-cache-control": {fmt.Sprintf("private, max-age=%d, immutable", int(presignReuse/time.Second))}}
-	if kind := mime.TypeByExtension(strings.ToLower(path.Ext(rel))); kind != "" {
-		params.Set("response-content-type", kind)
-	}
-	u, err := presigner.PresignedGetObject(ctx, s.cfg.Bucket, key, presignTTL, params)
-	if err != nil {
-		return "", err
-	}
-	if len(s.links) >= 4096 {
-		for k, l := range s.links {
-			if l.expires.Sub(now) <= presignTTL-presignReuse {
-				delete(s.links, k)
-			}
-		}
-	}
-	if s.links == nil {
-		s.links = map[string]presignedLink{}
-	}
-	s.links[id] = presignedLink{url: u.String(), expires: now.Add(presignTTL)}
-	return u.String(), nil
-}
-
 func (s *s3PhotoSource) Open(ctx context.Context, rel string) (readSeekCloser, error) {
-	return s.open(ctx, rel, "", "")
+	return s.open(ctx, rel, "", "", "")
 }
 
 func (s *s3PhotoSource) OpenVersion(ctx context.Context, object sourceObject) (readSeekCloser, error) {
-	return s.open(ctx, object.RelPath, object.Version, object.ETag)
+	return s.open(ctx, object.RelPath, object.Version, object.ETag, object.VersionID)
 }
 
-func (s *s3PhotoSource) open(ctx context.Context, rel, version, etag string) (readSeekCloser, error) {
+func (s *s3PhotoSource) open(ctx context.Context, rel, version, etag, versionID string) (readSeekCloser, error) {
 	key, err := s.objectKey(rel)
 	if err != nil {
 		return nil, err
@@ -653,7 +479,7 @@ func (s *s3PhotoSource) open(ctx context.Context, rel, version, etag string) (re
 	if err != nil {
 		return nil, err
 	}
-	options := minio.GetObjectOptions{}
+	options := minio.GetObjectOptions{VersionID: versionID}
 	if etag != "" {
 		if err := options.SetMatchETag(etag); err != nil {
 			return nil, err
@@ -798,28 +624,4 @@ func describeSourceError(err error) string {
 		return "连不上 Endpoint：检查地址、端口和协议（" + msg + "）"
 	}
 	return msg
-}
-
-func safeRelPath(root, rel string) (string, error) {
-	if rel == "" || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("bad path")
-	}
-	clean := filepath.Clean(rel)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("bad path")
-	}
-	full := filepath.Join(root, clean)
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
-	}
-	absFull, err := filepath.Abs(full)
-	if err != nil {
-		return "", err
-	}
-	sep := string(filepath.Separator)
-	if absFull != absRoot && !strings.HasPrefix(absFull, absRoot+sep) {
-		return "", fmt.Errorf("outside root")
-	}
-	return absFull, nil
 }

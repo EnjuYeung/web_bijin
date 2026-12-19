@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, FolderHeart, Link2, RefreshCw, SearchX, X } from "lucide-react";
+import { PhotoThumbnail } from "@/components/photo-thumbnail";
 import { api, type AlbumPage, type Person } from "@/lib/api";
 import { albumNames, defaultSort, directionLabel, emptyFilter, filtering, matchesFilter, peopleText, readAlbumFilter, readAlbumSort, shareLabels, shareState, sortAlbums, sortFor, sortLabels, writeAlbumFilter, writeAlbumSort, type AlbumFilter, type AlbumSort, type AlbumSortKey, type ShareState } from "@/lib/albums";
 import { nameIdentity } from "@/lib/names";
@@ -81,7 +82,7 @@ export function Albums({ sharing, onCount }: { sharing: boolean; onCount: (count
         const state = shareState(album);
         const shareText = state === "partial" ? `部分已分享，${album.shared} / ${album.count} 张` : shareLabels[state];
         return <div key={album.id} className="album-select-card">{sharing && <span className="album-checkbox"><Checkbox id={"album-choice-" + album.id} aria-label={"选择相册「" + album.id + "」"} checked={selected.includes(album.id)} onCheckedChange={checked => setSelected(list => checked ? [...list, album.id] : list.filter(id => id !== album.id))} /></span>}<a className="album-card" href={"/?album=" + encodeURIComponent(album.id)} title={album.id === "." ? album.name : album.id} aria-label={`${album.name}，${album.count} 张照片${people ? "，" + people : ""}${sharing || state !== "none" ? "，" + shareText : ""}`}>
-          <img src={album.cover.thumb} alt="" width={album.cover.w} height={album.cover.h} loading="lazy" decoding="async" />
+          <PhotoThumbnail key={album.cover.thumb} photo={album.cover} lazy />
           {/* While 管理分享 is open the check takes this corner and the badge below shows the state. */}
           {!sharing && state !== "none" && <span className="album-share-mark" data-state={state} title={shareText} aria-hidden="true"><Link2 />{state === "partial" && <span>{album.shared}/{album.count}</span>}</span>}
           <span className="album-meta"><strong>{album.name}</strong>{people && <span className="album-people">{people}</span>}<small>{album.count.toLocaleString("zh-CN")} 张照片</small>{sharing && <Badge variant="secondary" className="max-w-full whitespace-normal">{shareLabels[state]} · {album.shared}/{album.count}</Badge>}</span>

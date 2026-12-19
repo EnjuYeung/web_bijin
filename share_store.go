@@ -10,14 +10,14 @@ var errShareStateChanged = errors.New("share state changed")
 
 // An inactive row keeps its generation so a delayed write cannot reopen it.
 type photoShare struct {
-	PhotoID                                                  int64
-	Token                                                    string
-	Generation                                               int64
-	SourceKey, SourceVersion, Scope, Digest, MIME, Extension string
-	Size                                                     int64
+	PhotoID                                                             int64
+	Token                                                               string
+	Generation                                                          int64
+	SourceKey, SourceVersion, Scope, Digest, MIME, Extension, VersionID string
+	Size                                                                int64
 }
 
-const shareColumns = "photo_id, COALESCE(token, ''), generation, source_key, source_version, source_scope, sha256, mime, extension, size"
+const shareColumns = "photo_id, COALESCE(token, ''), generation, source_key, source_version, source_scope, sha256, mime, extension, size, version_id"
 
 // retireShares ends permits: the address stops working and the generation
 // moves on, so a delayed write for the old one is refused. Append a WHERE.
@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS photo_shares (
  sha256 TEXT NOT NULL DEFAULT '',
  mime TEXT NOT NULL DEFAULT '',
  extension TEXT NOT NULL DEFAULT '',
- size INTEGER NOT NULL DEFAULT 0
+ size INTEGER NOT NULL DEFAULT 0,
+ version_id TEXT NOT NULL DEFAULT ''
 );
 INSERT OR IGNORE INTO photo_shares (photo_id) SELECT id FROM photos;
 DROP TRIGGER IF EXISTS photos_insert_shares;
@@ -49,21 +50,31 @@ CREATE TRIGGER photos_delete_shares BEFORE DELETE ON photos BEGIN
  UPDATE photo_shares SET token = NULL, generation = generation + 1 WHERE photo_id = OLD.id;
 END;
 DROP TRIGGER IF EXISTS photos_change_shares;
-CREATE TRIGGER photos_change_shares AFTER UPDATE ON photos
+CREATE TRIGGER photos_change_shares AFTER UPDATE OF rel_path, source_version, size, mtime_unix, version_id, display_path, broken, width, height ON photos
 WHEN OLD.rel_path != NEW.rel_path OR OLD.source_version != NEW.source_version OR OLD.size != NEW.size OR OLD.mtime_unix != NEW.mtime_unix
- OR OLD.display_path != NEW.display_path OR NEW.broken != 0 OR NEW.width <= 0 OR NEW.height <= 0
+ OR (OLD.version_id != '' AND OLD.version_id != NEW.version_id)
+ OR OLD.display_path != NEW.display_path OR (OLD.broken = 0 AND NEW.broken != 0)
+ OR (OLD.width > 0 AND OLD.height > 0 AND (NEW.width <= 0 OR NEW.height <= 0))
 BEGIN
  UPDATE photo_shares SET token = NULL, generation = generation + 1
  WHERE photo_id = NEW.id;
 END;
 `)
+	if err != nil {
+		return err
+	}
+	has, err := s.hasColumn("photo_shares", "version_id")
+	if err != nil || has {
+		return err
+	}
+	_, err = s.db.Exec("ALTER TABLE photo_shares ADD COLUMN version_id TEXT NOT NULL DEFAULT ''")
 	return err
 }
 
 func scanShare(row *sql.Row, id int64) (photoShare, error) {
 	sh := photoShare{PhotoID: id}
 	err := row.Scan(&sh.PhotoID, &sh.Token, &sh.Generation, &sh.SourceKey, &sh.SourceVersion,
-		&sh.Scope, &sh.Digest, &sh.MIME, &sh.Extension, &sh.Size)
+		&sh.Scope, &sh.Digest, &sh.MIME, &sh.Extension, &sh.Size, &sh.VersionID)
 	if err == sql.ErrNoRows {
 		return photoShare{PhotoID: id}, nil
 	}
@@ -138,6 +149,13 @@ func (s *store) writeShare(tx *sql.Tx, p photo, expected int64, fresh photoShare
 	if matches != 1 {
 		return photoShare{}, false, errSourceChanged
 	}
+	c, err := storageOfPhoto(tx, p.sourceKey())
+	if err != nil {
+		return photoShare{}, false, err
+	}
+	if fresh.Scope != storageScope(c) {
+		return photoShare{}, false, errSourceChanged
+	}
 	current, err := scanShare(tx.QueryRow("SELECT "+shareColumns+" FROM photo_shares WHERE photo_id = ?", p.ID), p.ID)
 	if err != nil {
 		return photoShare{}, false, err
@@ -147,7 +165,8 @@ func (s *store) writeShare(tx *sql.Tx, p photo, expected int64, fresh photoShare
 		return photoShare{}, false, errShareStateChanged
 	}
 	if current.Token != "" {
-		if current.Digest != fresh.Digest || current.Scope != fresh.Scope || current.SourceKey != fresh.SourceKey || current.SourceVersion != fresh.SourceVersion {
+		if current.Scope != fresh.Scope || current.SourceKey != fresh.SourceKey || current.SourceVersion != fresh.SourceVersion ||
+			current.Size != fresh.Size || current.MIME != fresh.MIME || (current.VersionID != "" && current.VersionID != fresh.VersionID) {
 			if _, err = tx.Exec(retireShares+"photo_id = ?", p.ID); err != nil {
 				return photoShare{}, false, err
 			}
@@ -157,13 +176,13 @@ func (s *store) writeShare(tx *sql.Tx, p photo, expected int64, fresh photoShare
 	}
 	fresh.PhotoID, fresh.Generation = p.ID, current.Generation+1
 	_, err = tx.Exec(`INSERT INTO photo_shares
- (photo_id, token, generation, source_key, source_version, source_scope, sha256, mime, extension, size)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ (photo_id, token, generation, source_key, source_version, source_scope, sha256, mime, extension, size, version_id)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(photo_id) DO UPDATE SET token=excluded.token, generation=excluded.generation,
  source_key=excluded.source_key, source_version=excluded.source_version, source_scope=excluded.source_scope,
- sha256=excluded.sha256, mime=excluded.mime, extension=excluded.extension, size=excluded.size`,
+ sha256=excluded.sha256, mime=excluded.mime, extension=excluded.extension, size=excluded.size, version_id=excluded.version_id`,
 		fresh.PhotoID, fresh.Token, fresh.Generation, fresh.SourceKey, fresh.SourceVersion,
-		fresh.Scope, fresh.Digest, fresh.MIME, fresh.Extension, fresh.Size)
+		fresh.Scope, fresh.Digest, fresh.MIME, fresh.Extension, fresh.Size, fresh.VersionID)
 	if err != nil {
 		return photoShare{}, false, err
 	}

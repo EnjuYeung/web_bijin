@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -21,11 +23,13 @@ type fakeS3 struct {
 	srv       *httptest.Server
 	bucket    string
 	accessKey string
+	diskRoot  string
 	location  string // empty: GetBucketLocation returns NotImplemented
 
 	mu          sync.Mutex
 	objects     map[string][]byte
 	uploadIDs   map[string]string
+	mislabel    map[string]string // Content-Type by key, when it does not fit the bytes
 	down        bool
 	delay       time.Duration // added to every object GET
 	requests    []string
@@ -107,6 +111,19 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		fakeError(w, http.StatusServiceUnavailable, "ServiceUnavailable")
 		return
 	}
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, PUT, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Range, If-None-Match, Content-Type, X-Amz-Meta-Bijin-Upload")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if f.diskRoot != "" {
+		if _, err := os.Stat(f.diskRoot); err != nil {
+			fakeError(w, http.StatusServiceUnavailable, "ServiceUnavailable")
+			return
+		}
+	}
 	// Header or presigned query credentials; signatures are not verified.
 	if !strings.Contains(r.Header.Get("Authorization"), "Credential="+f.accessKey+"/") &&
 		!strings.HasPrefix(r.URL.Query().Get("X-Amz-Credential"), f.accessKey+"/") {
@@ -145,6 +162,33 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">%s</LocationConstraint>`, f.location)
 	case key == "" && r.Method == http.MethodGet:
 		prefix := q.Get("prefix")
+		if f.diskRoot != "" {
+			list := fakeList{Name: f.bucket, Prefix: prefix, MaxKeys: 1000}
+			err := filepath.WalkDir(f.diskRoot, func(name string, entry os.DirEntry, err error) error {
+				if err != nil || entry.IsDir() {
+					return err
+				}
+				rel, err := filepath.Rel(f.diskRoot, name)
+				if err != nil || !strings.HasPrefix(rel, prefix) {
+					return err
+				}
+				data, err := os.ReadFile(name)
+				if err != nil {
+					return err
+				}
+				list.Contents = append(list.Contents, fakeObject{Key: filepath.ToSlash(rel), LastModified: lastModified.Format(time.RFC3339),
+					ETag: fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum(data))), Size: len(data)})
+				return nil
+			})
+			if err != nil {
+				fakeError(w, http.StatusServiceUnavailable, "ServiceUnavailable")
+				return
+			}
+			list.KeyCount = len(list.Contents)
+			w.Header().Set("Content-Type", "application/xml")
+			_ = xml.NewEncoder(w).Encode(list)
+			return
+		}
 		f.mu.Lock()
 		keys := make([]string, 0, len(f.objects))
 		for k := range f.objects {
@@ -169,7 +213,13 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		delay := f.delay
 		uploadID := f.uploadIDs[key]
 		beforeServe := f.beforeServe
+		label := f.mislabel[key]
 		f.mu.Unlock()
+		if f.diskRoot != "" {
+			var err error
+			data, err = os.ReadFile(filepath.Join(f.diskRoot, filepath.FromSlash(key)))
+			ok = err == nil
+		}
 		if !ok {
 			fakeError(w, http.StatusNotFound, "NoSuchKey")
 			return
@@ -182,7 +232,17 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("ETag", fmt.Sprintf(`"%x"`, md5.Sum(data)))
 		w.Header().Set("Last-Modified", lastModified.Format(http.TimeFormat))
-		w.Header().Set("Content-Type", "image/jpeg")
+		if label == "" {
+			label = http.DetectContentType(data)
+		}
+		w.Header().Set("Content-Type", label)
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
+		for _, header := range []string{"Content-Type", "Cache-Control", "Content-Disposition"} {
+			if value := q.Get("response-" + strings.ToLower(header)); value != "" {
+				w.Header().Set(header, value)
+			}
+		}
 		if uploadID != "" {
 			w.Header().Set("X-Amz-Meta-Bijin-Upload", uploadID)
 		}

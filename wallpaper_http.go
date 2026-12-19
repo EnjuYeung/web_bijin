@@ -2,15 +2,12 @@ package main
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
-	"strings"
-	"time"
 )
 
 // wallID is a stable UUID-shaped id of one photo version (UUIDv8 layout).
@@ -80,6 +77,7 @@ func publicHeaders(w http.ResponseWriter) {
 	h.Set("Access-Control-Allow-Origin", "*")
 	h.Set("Cross-Origin-Resource-Policy", "cross-origin")
 	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Access-Control-Expose-Headers", "ETag, Content-Range, Accept-Ranges")
 }
 
 func handleWallpaperPreflight(w http.ResponseWriter, r *http.Request) {
@@ -92,7 +90,7 @@ func handleWallpaperPreflight(w http.ResponseWriter, r *http.Request) {
 
 // handleRandomWallpaper redirects to a random wallpaper by default, or
 // describes it with format=json; 204 means nothing matches.
-func handleRandomWallpaper(w http.ResponseWriter, r *http.Request, st *store) {
+func handleRandomWallpaper(w http.ResponseWriter, r *http.Request, photos *photoProcessor) {
 	publicHeaders(w)
 	w.Header().Set("Cache-Control", "no-store")
 	f, format, err := parseWallQuery(r.URL.Query())
@@ -100,8 +98,12 @@ func handleRandomWallpaper(w http.ResponseWriter, r *http.Request, st *store) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	v, ok, err := st.randomWallpaper(f)
+	v, ok, err := photos.pickWallpaper(f)
 	if err != nil {
+		if errors.Is(err, errDerivativeUnavailable) {
+			http.Error(w, "wallpaper unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "list failed"})
 		return
 	}
@@ -120,35 +122,4 @@ func handleRandomWallpaper(w http.ResponseWriter, r *http.Request, st *store) {
 			"mime": "image/webp", "bytes": v.Bytes, "sha256": v.SHA256, "path": v.mediaPath()},
 		"url": v.mediaPath(),
 	})
-}
-
-// handleWallpaperMedia serves one current wallpaper by content hash. A
-// removed or replaced photo's old URL is answered with 404.
-func handleWallpaperMedia(w http.ResponseWriter, r *http.Request, st *store, dir string) {
-	publicHeaders(w)
-	sha, ok := strings.CutSuffix(r.PathValue("name"), ".webp")
-	if !ok || !wallSHA.MatchString(sha) || r.PathValue("prefix") != sha[:2] {
-		http.NotFound(w, r)
-		return
-	}
-	file, found, err := st.wallpaperFile(sha)
-	if err != nil {
-		http.Error(w, "lookup failed", http.StatusInternalServerError)
-		return
-	}
-	if !found {
-		http.NotFound(w, r)
-		return
-	}
-	f, err := os.Open(filepath.Join(dir, filepath.Base(file)))
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer f.Close()
-	h := w.Header()
-	h.Set("Content-Type", "image/webp")
-	h.Set("Cache-Control", "public, max-age=31536000, immutable")
-	h.Set("ETag", `"`+sha+`"`)
-	http.ServeContent(w, r, "", time.Time{}, f)
 }

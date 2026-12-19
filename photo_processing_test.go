@@ -64,7 +64,19 @@ func prepareTestThumbnail(th *thumbCache, ctx context.Context, p photo) error {
 	if err != nil {
 		return err
 	}
-	return th.save(p, d.thumb)
+	return th.files.publish(d.thumb, d.tw, d.th, func(derivative) error { return nil })
+}
+
+func testThumbPath(th *thumbCache, p photo) string {
+	d, err := th.store.currentThumb(p.ID, p.SourceVersion)
+	if err != nil {
+		return th.path(p)
+	}
+	return th.files.path(d.sha)
+}
+
+func removeTestThumb(th *thumbCache, p photo) error {
+	return os.Remove(testThumbPath(th, p))
 }
 
 func statTestSource(ctx context.Context, source photoSource, rel string) (sourceObject, error) {
@@ -142,7 +154,7 @@ func TestPhotoProcessingWaitingVersionUpdateDeleteAndCancel(t *testing.T) {
 			}
 			previous, _, _ := st.getBySourceKey(key)
 			old, err := sc.sources.Stat(context.Background(), key)
-			if err != nil || os.Remove(th.path(previous)) != nil {
+			if err != nil || removeTestThumb(th, previous) != nil {
 				t.Fatal("setup", err)
 			}
 			reading, release := make(chan struct{}), make(chan struct{})
@@ -287,12 +299,10 @@ func TestPhotoProcessingThumbnailDoesNotWaitForWallpapers(t *testing.T) {
 }
 
 func TestPhotoProcessingWallpaperFailureAndGIFResults(t *testing.T) {
-	_, src, th, sc := fixSetup(t)
-	blocker := th.wallDir + "/blocked"
-	if err := os.WriteFile(blocker, []byte("file instead of directory"), 0600); err != nil {
+	st, src, _, sc := fixSetup(t)
+	if _, err := st.db.Exec("CREATE TRIGGER fixture_wall_failure BEFORE INSERT ON variants WHEN NEW.profile!='thumb-720' BEGIN SELECT RAISE(ABORT,'fixture wallpaper failure'); END"); err != nil {
 		t.Fatal(err)
 	}
-	th.wallDir = blocker
 	result := sc.photos.SyncKey(context.Background(), "a.jpg")
 	if result.Err == nil || !result.AlbumUsable || result.WallpapersReady || !result.Retryable || result.Invalid {
 		t.Fatal(result)
@@ -301,7 +311,7 @@ func TestPhotoProcessingWallpaperFailureAndGIFResults(t *testing.T) {
 	if err != nil || len(thumb.Bytes) == 0 {
 		t.Fatal(err)
 	}
-	if err := os.Remove(blocker); err != nil {
+	if _, err := st.db.Exec("DROP TRIGGER fixture_wall_failure"); err != nil {
 		t.Fatal(err)
 	}
 	result = sc.photos.SyncKey(context.Background(), "a.jpg")
@@ -324,7 +334,7 @@ func TestPhotoProcessingThumbnailRepairUsesCurrentVersion(t *testing.T) {
 		t.Fatal(result)
 	}
 	old, err := sc.photos.Thumbnail(context.Background(), 1, "")
-	if err != nil || os.Remove(th.path(old.Photo)) != nil {
+	if err != nil || removeTestThumb(th, old.Photo) != nil {
 		t.Fatal("setup", err)
 	}
 	f.put("a.jpg", gradientJPEG(96, 128, color.RGBA{90, 10, 60, 255}))
@@ -344,7 +354,7 @@ func TestPhotoProcessingThumbnailRepairUsesCurrentVersion(t *testing.T) {
 	if objectGets(f, "a.jpg")-before != 1 {
 		t.Fatal("repair reread the original")
 	}
-	if _, err := os.Stat(th.path(old.Photo)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(testThumbPath(th, old.Photo)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("repair restored old thumbnail")
 	}
 	if removed, err := sc.photos.RemoveIfUnchanged(context.Background(), old.Photo); err != nil || removed {

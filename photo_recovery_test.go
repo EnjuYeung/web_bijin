@@ -17,7 +17,7 @@ func TestRetryRejectedVersion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.upsert(photo{SourceKey: match.key, RelPath: name, Broken: true, SourceVersion: object.Version, InvalidReason: "test reason"}); err != nil {
+		if _, err := st.upsert(photo{SourceKey: match.key, RelPath: name, Size: object.Size, Broken: true, SourceVersion: object.Version, InvalidReason: "test reason"}); err != nil {
 			t.Fatal(err)
 		}
 		targets[name] = photoRecoveryEntry{Key: match.key, Version: object.Version}

@@ -137,17 +137,15 @@ type settingsHarness struct {
 
 func newSettingsHarness(t *testing.T) *settingsHarness {
 	t.Helper()
-	photos := t.TempDir()
 	data := t.TempDir()
-	writeJPEG(t, filepath.Join(photos, "local.jpg"), 300, 200, color.RGBA{200, 80, 40, 255})
 	st, err := openStore(filepath.Join(data, "bijin.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	sources := newSourceSet(&localPhotoSource{root: photos})
+	sources := newSourceSet(nil)
 	th := newThumbCache(filepath.Join(data, "thumbs"), filepath.Join(data, "wallpapers"), sources, 1)
-	sc := newScanner(config{PhotosDir: "/photos", PhotosHostDir: "/mnt/user/photos", DataDir: data, ScanEvery: time.Hour, MaxPixels: 64_000_000}, st, th, sources)
+	sc := newScanner(config{DataDir: data, ScanEvery: time.Hour, MaxPixels: 64_000_000}, st, th, sources)
 	srv := httptest.NewServer(newRouter(st, sc, th, sources, "Asia/Shanghai", testGate()))
 	t.Cleanup(srv.Close)
 	return &settingsHarness{srv: srv, st: st, sc: sc, sources: sources, cookie: loginCookie(t, srv, "juen", "secret")}
@@ -208,7 +206,8 @@ func TestSettingsAPIRequiresLogin(t *testing.T) {
 // so like every other write they only accept this site's own pages.
 func TestSettingsWritesRefuseOtherSites(t *testing.T) {
 	h := newSettingsHarness(t)
-	body := map[string]any{"name": "x", "endpoint": "http://127.0.0.1:1", "bucket": "photos", "accessKey": "k", "secretKey": "s", "region": "us-east-1"}
+	f := newFakeS3(t, "photos")
+	body := map[string]any{"name": "x", "endpoint": f.srv.URL, "bucket": "photos", "accessKey": "test-ak", "secretKey": "test-sk", "region": "us-east-1", "addressing": "path"}
 	routes := [][2]string{{"POST", "/api/storages"}, {"PUT", "/api/storages/1"}, {"DELETE", "/api/storages/1"}, {"POST", "/api/storages/test"}}
 	for _, header := range []map[string]string{{"Sec-Fetch-Site": "cross-site"}, {"Origin": "https://evil.example"}, {"Origin": "null"}} {
 		for _, r := range routes {
@@ -237,8 +236,7 @@ func TestSettingsAPIStorageLifecycle(t *testing.T) {
 	}
 
 	code, got, _ := h.json(t, "GET", "/api/settings", nil)
-	local := got["local"].(map[string]any)
-	if code != 200 || local["hostDir"] != "/mnt/user/photos" || local["containerDir"] != "/photos" || local["photos"].(float64) != 1 || got["scanEvery"].(float64) != 3600 {
+	if code != 200 || got["local"] != nil || got["scanEvery"].(float64) != 3600 {
 		t.Fatalf("settings: %d %v", code, got)
 	}
 	if len(got["storages"].([]any)) != 0 {
@@ -269,7 +267,7 @@ func TestSettingsAPIStorageLifecycle(t *testing.T) {
 	if s := h.sc.snapshot(); !s.Queued {
 		t.Fatal("saving did not queue a scan")
 	}
-	if len(h.sources.all()) != 2 {
+	if len(h.sources.all()) != 1 {
 		t.Fatal("storage not applied")
 	}
 	if code, body, _ := h.json(t, "POST", "/api/storages", input); code != 400 || !strings.Contains(body["error"].(string), "已经添加过") {
@@ -294,14 +292,14 @@ func TestSettingsAPIStorageLifecycle(t *testing.T) {
 	// The storage prefix is not part of the display path, so its top-level
 	// photos join the local root album.
 	code, list, _ := h.json(t, "GET", "/api/photos?album=.", nil)
-	if code != 200 || list["total"].(float64) != 3 {
+	if code != 200 || list["total"].(float64) != 2 {
 		t.Fatalf("merged root album: %v", list)
 	}
 	if code, list, _ = h.json(t, "GET", "/api/photos?album=album", nil); code != 200 || list["total"].(float64) != 0 {
 		t.Fatalf("prefix leaked into album path: %v", list)
 	}
 	code, list, _ = h.json(t, "GET", "/api/photos", nil)
-	if code != 200 || list["total"].(float64) != 3 {
+	if code != 200 || list["total"].(float64) != 2 {
 		t.Fatalf("photos: %v", list)
 	}
 	var remoteID float64
@@ -355,13 +353,13 @@ func TestSettingsAPIStorageLifecycle(t *testing.T) {
 	if code, _, _ := h.json(t, "DELETE", "/api/storages/abc", nil); code != 404 {
 		t.Fatalf("delete bad id: %d", code)
 	}
-	if len(h.sources.all()) != 1 {
+	if len(h.sources.all()) != 0 {
 		t.Fatal("deleted storage still applied")
 	}
 	if err := h.sc.walk(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := h.st.countOK(); n != 1 {
+	if n, _ := h.st.countOK(); n != 0 {
 		t.Fatalf("photos after delete = %d", n)
 	}
 }

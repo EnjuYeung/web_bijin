@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"image"
 	"math"
@@ -77,6 +75,41 @@ func wantsWallpaper(rel string) bool {
 	return isImageName(rel) && !strings.EqualFold(path.Ext(rel), ".gif")
 }
 
+func (p photo) wantsWallpaper() bool {
+	if p.MIME != "" {
+		return p.MIME != "image/gif"
+	}
+	return wantsWallpaper(p.RelPath)
+}
+
+func (t *thumbCache) openWallpaper(v wallpaper) (*os.File, error) {
+	if v.File == "" {
+		return t.files.open(derivative{sha: v.SHA256, w: v.Width, h: v.Height, bytes: v.Bytes})
+	}
+	if filepath.Base(v.File) != v.File {
+		return nil, fmt.Errorf("invalid legacy wallpaper path")
+	}
+	f, err := os.Open(filepath.Join(t.wallDir, v.File))
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && info.Mode().IsRegular() && info.Size() == v.Bytes {
+		return f, nil
+	}
+	f.Close()
+	return nil, fmt.Errorf("invalid legacy wallpaper file")
+}
+
+func (t *thumbCache) wallpaperReady(v wallpaper) bool {
+	f, err := t.openWallpaper(v)
+	if err != nil {
+		return false
+	}
+	f.Close()
+	return true
+}
+
 // wallpaper is one stored wallpaper of a photo version.
 type wallpaper struct {
 	PhotoID       int64
@@ -101,45 +134,43 @@ func wallFile(p photo, profile string) string {
 	return fmt.Sprintf("%d-%s-%s.webp", p.ID, photoVersion(p), profile)
 }
 
-// wallpapersReady reports whether a photo version has all its wallpapers.
 func (p *photoProcessor) wallpapersReady(target photo) (bool, error) {
-	if target.Broken || !wantsWallpaper(target.RelPath) {
-		return true, nil
+	missing, err := p.missingWallpapers(target)
+	return len(missing) == 0 && err == nil, err
+}
+
+// Only broken or missing specifications need encoding. A working companion
+// variant keeps its hash even if encoding settings have changed.
+func (p *photoProcessor) missingWallpapers(target photo) ([]wallProfile, error) {
+	if target.Broken || !target.wantsWallpaper() {
+		return nil, nil
 	}
 	rows, err := p.store.wallpapersOf(target.ID)
 	if err != nil {
-		return false, err
-	}
-	want := wallProfilesFor(target.Width, target.Height)
-	if len(rows) != len(want) {
-		return false, nil
+		return nil, err
 	}
 	have := make(map[string]wallpaper, len(rows))
 	for _, r := range rows {
 		have[r.Profile] = r
 	}
-	for _, prof := range want {
+	var missing []wallProfile
+	for _, prof := range wallProfilesFor(target.Width, target.Height) {
 		r, ok := have[prof.Name]
-		if !ok || r.SourceVersion != target.SourceVersion || r.File != wallFile(target, prof.Name) {
-			return false, nil
-		}
-		if info, err := os.Stat(filepath.Join(p.thumbs.wallDir, r.File)); err != nil || !info.Mode().IsRegular() {
-			return false, nil
+		if !ok || r.SourceVersion != target.SourceVersion || !p.thumbs.wallpaperReady(r) {
+			missing = append(missing, prof)
 		}
 	}
-	return true, nil
+	return missing, nil
 }
 
-// saveWallpapers encodes the wallpapers of a committed photo version from its
-// decoded image and saves them. Caller holds the photo's key lock and a
-// generation slot.
 func (p *photoProcessor) saveWallpapers(ctx context.Context, target photo, img image.Image) error {
-	if !wantsWallpaper(target.RelPath) {
-		return nil
+	missing, err := p.missingWallpapers(target)
+	if err != nil || len(missing) == 0 {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, imageReadTimeout)
 	defer cancel()
-	made, err := encodeWallpapers(ctx, img)
+	made, err := encodeWallpapers(ctx, img, missing)
 	if err != nil {
 		return err
 	}
@@ -154,12 +185,12 @@ type madeWallpaper struct {
 }
 
 // encodeWallpapers makes the profiles the image's shape needs.
-func encodeWallpapers(ctx context.Context, img image.Image) ([]madeWallpaper, error) {
+func encodeWallpapers(ctx context.Context, img image.Image, profiles []wallProfile) ([]madeWallpaper, error) {
 	w, h := img.Bounds().Dx(), img.Bounds().Dy()
 	orientation := wallOrientation(w, h)
 	var made []madeWallpaper
 	color := ""
-	for _, prof := range wallProfilesFor(w, h) {
+	for _, prof := range profiles {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -189,42 +220,15 @@ func encodeWallpapers(ctx context.Context, img image.Image) ([]madeWallpaper, er
 // version and replaces the photo's rows; files of earlier versions go
 // afterwards. Caller holds the photo's key lock.
 func (p *photoProcessor) commitWallpapers(ctx context.Context, target photo, made []madeWallpaper) error {
-	dir := p.thumbs.wallDir
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := p.validate(ctx, sourceObject{Key: target.sourceKey(), Version: target.SourceVersion, Size: target.Size}); err != nil {
 		return err
 	}
-	var rows []wallpaper
-	keep := map[string]bool{}
 	for _, m := range made {
-		file := wallFile(target, m.profile)
-		if err := writeFileAtomic(filepath.Join(dir, file), m.webp); err != nil {
+		if err := p.thumbs.files.publish(m.webp, m.w, m.h, func(d derivative) error {
+			return p.store.bindWallpaper(target, m, d)
+		}); err != nil {
 			return err
-		}
-		keep[file] = true
-		sum := sha256.Sum256(m.webp)
-		rows = append(rows, wallpaper{PhotoID: target.ID, Profile: m.profile, SourceVersion: target.SourceVersion, Orientation: m.orientation,
-			Width: m.w, Height: m.h, Bytes: int64(len(m.webp)), SHA256: hex.EncodeToString(sum[:]), Color: m.color, File: file})
-	}
-	if err := p.validate(ctx, sourceObject{Key: target.sourceKey(), Version: target.SourceVersion}); err != nil {
-		return err
-	}
-	if err := p.store.replaceWallpapers(target.ID, rows); err != nil {
-		return err
-	}
-	old, _ := filepath.Glob(filepath.Join(dir, fmt.Sprintf("%d-*.webp", target.ID)))
-	for _, f := range old {
-		if !keep[filepath.Base(f)] {
-			_ = os.Remove(f)
 		}
 	}
 	return nil
-}
-
-func writeFileAtomic(path string, b []byte) error {
-	tmp := path + ".tmp"
-	defer os.Remove(tmp)
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }

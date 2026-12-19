@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -195,11 +196,42 @@ func (s *store) getStorage(id int64) (s3Config, error) {
 	return c, err
 }
 
-// saveStorage inserts when c.ID is 0, otherwise updates. The same bucket and
-// prefix on the same endpoint may only be added once.
+func storageOfPhoto(tx *sql.Tx, key string) (s3Config, error) {
+	id, err := strconv.ParseInt(strings.TrimPrefix(keyOwner(key), "s3-"), 10, 64)
+	if err != nil || id <= 0 || !strings.HasPrefix(key, storageKeyPrefix(id)) {
+		return s3Config{}, errSourceNotConfigured
+	}
+	c, err := scanStorage(tx.QueryRow("SELECT "+storageColumns+" FROM storages WHERE id=?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return s3Config{}, errSourceNotConfigured
+	}
+	return c, err
+}
+
+func invalidateStoragePhotos(tx *sql.Tx, id int64) error {
+	_, err := tx.Exec("UPDATE photos SET broken=1, source_version='', invalid_reason='', mime='', version_id='', object_key='' WHERE instr(rel_path,?)=1",
+		storageKeyPrefix(id))
+	return err
+}
+
+func (s *store) storageChanged() {
+	s.cache.indexRevision.Add(1)
+	s.cache.shareRevision.Add(1)
+	s.cache.sourceRevision.Add(1)
+	s.cache.albumRevision.Add(1)
+	s.cache.wallRevision.Add(1)
+}
+
+// saveStorage inserts when c.ID is 0, otherwise updates. Changing the actual
+// source hides the old index and retires its permits in the same transaction.
 func (s *store) saveStorage(c s3Config) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
 	var dup int64
-	err := s.db.QueryRow(`SELECT id FROM storages WHERE endpoint = ? AND bucket = ? AND prefix = ? AND id != ?`,
+	err = tx.QueryRow("SELECT id FROM storages WHERE endpoint=? AND bucket=? AND prefix=? AND id!=?",
 		c.Endpoint, c.Bucket, c.Prefix, c.ID).Scan(&dup)
 	if err == nil {
 		return 0, invalid("这个 Bucket 和前缀已经添加过了")
@@ -207,39 +239,64 @@ func (s *store) saveStorage(c s3Config) (int64, error) {
 	if err != sql.ErrNoRows {
 		return 0, err
 	}
-	listV1, direct := 0, 0
-	if c.ListV1 {
-		listV1 = 1
-	}
-	if c.DirectOriginal {
-		direct = 1
-	}
 	if c.ID == 0 {
-		res, err := s.db.Exec(`INSERT INTO storages (name, endpoint, region, bucket, prefix, access_key, secret_key, addressing, list_v1, direct_original, public_endpoint) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			c.Name, c.Endpoint, c.Region, c.Bucket, c.Prefix, c.AccessKey, c.SecretKey, c.Addressing, listV1, direct, c.PublicEndpoint)
+		res, err := tx.Exec("INSERT INTO storages (name, endpoint, region, bucket, prefix, access_key, secret_key, addressing, list_v1, direct_original, public_endpoint) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+			c.Name, c.Endpoint, c.Region, c.Bucket, c.Prefix, c.AccessKey, c.SecretKey, c.Addressing, c.ListV1, c.DirectOriginal, c.PublicEndpoint)
 		if err != nil {
 			return 0, err
 		}
-		return res.LastInsertId()
+		id, err := res.LastInsertId()
+		if err != nil {
+			return 0, err
+		}
+		return id, tx.Commit()
 	}
-	res, err := s.db.Exec(`UPDATE storages SET name=?, endpoint=?, region=?, bucket=?, prefix=?, access_key=?, secret_key=?, addressing=?, list_v1=?, direct_original=?, public_endpoint=? WHERE id=?`,
-		c.Name, c.Endpoint, c.Region, c.Bucket, c.Prefix, c.AccessKey, c.SecretKey, c.Addressing, listV1, direct, c.PublicEndpoint, c.ID)
+	previous, err := scanStorage(tx.QueryRow("SELECT "+storageColumns+" FROM storages WHERE id=?", c.ID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, errStorageNotFound
+	}
 	if err != nil {
 		return 0, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return 0, errStorageNotFound
+	_, err = tx.Exec("UPDATE storages SET name=?, endpoint=?, region=?, bucket=?, prefix=?, access_key=?, secret_key=?, addressing=?, list_v1=?, direct_original=?, public_endpoint=? WHERE id=?",
+		c.Name, c.Endpoint, c.Region, c.Bucket, c.Prefix, c.AccessKey, c.SecretKey, c.Addressing, c.ListV1, c.DirectOriginal, c.PublicEndpoint, c.ID)
+	if err != nil {
+		return 0, err
+	}
+	changed := storageScope(previous) != storageScope(c)
+	if changed {
+		if err := invalidateStoragePhotos(tx, c.ID); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if changed {
+		s.storageChanged()
 	}
 	return c.ID, nil
 }
 
 func (s *store) deleteStorage(id int64) error {
-	res, err := s.db.Exec(`DELETE FROM storages WHERE id = ?`, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec("DELETE FROM storages WHERE id = ?", id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return errStorageNotFound
 	}
+	if err := invalidateStoragePhotos(tx, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.storageChanged()
 	return nil
 }

@@ -192,10 +192,12 @@ test("logout 05 during an upload asks first, and staying keeps the upload signed
   let recoveries = 0;
   page.on("request", request => { if (new URL(request.url()).pathname.endsWith("/verify")) recoveries++; });
   // Hold the upload body so the upload stays in progress.
-  await page.route("**/api/uploads/*/local", () => {});
+  await page.route("http://127.0.0.1:18093/gallery/**", async route => {
+    if (route.request().method() !== "PUT") await route.continue();
+  });
   await page.goto("/?view=upload");
   await page.locator("#upload-target").click();
-  await page.getByRole("option", { name: "本地 · 本地照片目录", exact: true }).click();
+  await page.getByRole("option", { name: "测试图库", exact: true }).click();
   await page.locator("#upload-file-input").setInputFiles({ name: "held.jpg", mimeType: "image/jpeg", buffer: await readFile(resolve("../photos/batch/01.jpg")) });
   await page.locator("#upload-start").click();
   await expect(page.locator("#upload-list li")).toHaveAttribute("data-phase", "uploading");

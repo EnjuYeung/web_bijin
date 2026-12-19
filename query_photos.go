@@ -6,7 +6,8 @@ import (
 )
 
 const visiblePhotos = "broken = 0 AND width > 0 AND height > 0"
-const photoColumns = "id, rel_path, display_path, size, mtime_unix, width, height, broken, source_version"
+const thumbSHAColumn = "COALESCE((SELECT v.sha256 FROM variants v WHERE v.photo_id=photos.id AND v.source_version=photos.source_version AND v.profile='thumb-720'),'')"
+const photoColumns = "id, rel_path, display_path, size, mtime_unix, width, height, broken, source_version," + thumbSHAColumn
 
 func (s *store) migratePhotoQueries() error {
 	has, err := s.hasColumn("photos", "album_path")
@@ -167,7 +168,7 @@ func (s *store) photosByIDs(order []rankedPhoto, album string, shared bool) (map
 	for rows.Next() {
 		var p photo
 		var broken int
-		if err := rows.Scan(&p.ID, &p.SourceKey, &p.RelPath, &p.Size, &p.MtimeUnix, &p.Width, &p.Height, &broken, &p.SourceVersion); err != nil {
+		if err := rows.Scan(&p.ID, &p.SourceKey, &p.RelPath, &p.Size, &p.MtimeUnix, &p.Width, &p.Height, &broken, &p.SourceVersion, &p.ThumbSHA); err != nil {
 			return nil, err
 		}
 		p.Broken = broken != 0
@@ -255,7 +256,8 @@ WITH summary AS (
  FROM photos WHERE ` + visiblePhotos + ` GROUP BY album_path
 )
 SELECT a.album_path, a.photo_count, a.added,
- p.id, p.rel_path, p.display_path, p.size, p.mtime_unix, p.width, p.height, p.broken, p.source_version
+ p.id, p.rel_path, p.display_path, p.size, p.mtime_unix, p.width, p.height, p.broken, p.source_version,
+ COALESCE((SELECT v.sha256 FROM variants v WHERE v.photo_id=p.id AND v.source_version=p.source_version AND v.profile='thumb-720'),'')
 FROM summary a JOIN photos p ON p.id = (
  SELECT id FROM photos WHERE album_path = a.album_path AND ` + visiblePhotos + `
  ORDER BY mtime_unix DESC, id DESC LIMIT 1
@@ -269,7 +271,7 @@ FROM summary a JOIN photos p ON p.id = (
 			var a albumSummary
 			var broken int
 			p := &a.Cover
-			if err := rows.Scan(&a.ID, &a.Count, &a.Added, &p.ID, &p.SourceKey, &p.RelPath, &p.Size, &p.MtimeUnix, &p.Width, &p.Height, &broken, &p.SourceVersion); err != nil {
+			if err := rows.Scan(&a.ID, &a.Count, &a.Added, &p.ID, &p.SourceKey, &p.RelPath, &p.Size, &p.MtimeUnix, &p.Width, &p.Height, &broken, &p.SourceVersion, &p.ThumbSHA); err != nil {
 				return nil, err
 			}
 			p.Broken = broken != 0

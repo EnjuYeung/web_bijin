@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { CircleAlert, Cloud, FolderPlus, HardDrive, ImagePlus, RefreshCw, Trash2, Upload, X } from "lucide-react";
+import { CircleAlert, Cloud, FolderPlus, ImagePlus, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import { api, humanSize } from "@/lib/api";
 import { dropSelection, folderSelection, photoSelection, type UploadTarget } from "@/lib/upload";
 import { createUploadBatch, type UploadPhase } from "@/lib/upload-batch";
@@ -39,7 +39,7 @@ export default function UploadPanel() {
 }
 
 function UploadContents({ settings }: { settings: Targets }) {
-  const [batch] = useState(() => createUploadBatch({ adapter: uploadHTTP, limits: settings, initialTarget: settings.targets.find(item => item.kind === "s3")?.id || "local" }));
+  const [batch] = useState(() => createUploadBatch({ adapter: uploadHTTP, limits: settings, initialTarget: settings.targets[0]?.id || "" }));
   const state = useSyncExternalStore(batch.subscribe, batch.getSnapshot, batch.getSnapshot);
   const { rows, target, running: busy, reading, configurationLocked, error, note, totalBytes, transferBytes, sentBytes, percent, ready, skipped, failed, canStart: pending } = state;
   const [dragging, setDragging] = useState(false);
@@ -81,12 +81,12 @@ function UploadContents({ settings }: { settings: Targets }) {
     {error && <Alert variant="destructive" id="upload-error"><CircleAlert aria-hidden="true" /><AlertDescription>{error}</AlertDescription></Alert>}
     <Card className="source-card">
       <CardHeader className="upload-head"><CardTitle><h2><Upload aria-hidden="true" />上传图片</h2></CardTitle>
-        <CardAction><OptionSelect id="upload-target" label="保存位置" value={target} choices={settings.targets.map(item => ({ value: item.id, label: (item.kind === "local" ? "本地 · " : "S3 · ") + item.name }))} disabled={configurationLocked} onChange={value => batch.setTarget(value)} /></CardAction></CardHeader>
+        <CardAction><OptionSelect id="upload-target" label="保存位置" value={target} choices={settings.targets.map(item => ({ value: item.id, label: item.name }))} disabled={configurationLocked} onChange={value => batch.setTarget(value)} /></CardAction></CardHeader>
       <CardContent className="upload-content">
         <input id="upload-file-input" ref={fileInput} type="file" accept={accept} multiple hidden aria-label="选择图片" onChange={event => { const files = Array.from(event.target.files || []); void batch.select(() => photoSelection(files)); event.target.value = ""; }} />
         <input id="upload-folder-input" ref={folderInput} type="file" multiple hidden aria-label="添加文件夹" {...({ webkitdirectory: "" } as React.InputHTMLAttributes<HTMLInputElement>)} onChange={event => { const files = Array.from(event.target.files || []); void batch.select(() => photoSelection(files, true)); event.target.value = ""; }} />
         <div id="upload-drop" className={"upload-drop" + (dragging ? " is-dragging" : "")} onDrop={event => void drop(event)} onDragOver={event => { event.preventDefault(); if (!busy && !reading) setDragging(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}>
-          {target === "local" ? <HardDrive aria-hidden="true" /> : <Cloud aria-hidden="true" />}
+          <Cloud aria-hidden="true" />
           <p>拖入图片或多个文件夹</p>
           <div className="upload-buttons"><Button id="upload-select-files" variant="outline" disabled={busy || reading} onClick={() => fileInput.current?.click()}><ImagePlus aria-hidden="true" data-icon="inline-start" />选择图片</Button><Button id="upload-select-folder" variant="outline" disabled={busy || reading} onClick={() => void selectFolder()}><FolderPlus aria-hidden="true" data-icon="inline-start" />添加文件夹</Button></div>
         </div>

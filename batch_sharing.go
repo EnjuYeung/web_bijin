@@ -250,7 +250,7 @@ func (a *batchAPI) run(ctx context.Context, id string, revision int64) {
 }
 
 // prepareItem checks a photo against the one chosen for the task and, to open
-// a share, verifies its original in a snapshot like a single copy does.
+// a share, checks its source metadata the same way as a single copy.
 func (a *batchAPI) prepareItem(ctx context.Context, mode string, it batchItem) (photoShare, error) {
 	st := a.share.store
 	p, ok, err := st.getByID(it.ID)
@@ -270,22 +270,7 @@ func (a *batchAPI) prepareItem(ctx context.Context, mode string, it batchItem) (
 	if mode != "open" {
 		return photoShare{}, nil
 	}
-	release, err := a.share.owner.acquire(ctx)
-	if err != nil {
-		return photoShare{}, err
-	}
-	snap, err := a.share.snapshot(ctx, it.Photo)
-	release()
-	if err != nil {
-		return photoShare{}, err
-	}
-	snap.file.Close()
-	var token [32]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		return photoShare{}, err
-	}
-	return photoShare{Token: base64.RawURLEncoding.EncodeToString(token[:]), SourceKey: it.Photo.sourceKey(), SourceVersion: it.Photo.SourceVersion,
-		Scope: snap.scope, Digest: snap.digest, MIME: snap.mime, Extension: snap.extension, Size: snap.size}, nil
+	return a.share.prepare(ctx, p, current)
 }
 
 func (a *batchAPI) commitItem(id string, revision int64, mode string, it batchItem, fresh photoShare, itemErr error) error {

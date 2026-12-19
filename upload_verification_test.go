@@ -8,8 +8,6 @@ import (
 	"image/color"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -25,33 +23,6 @@ func verifyUploadTest(t *testing.T, a *uploadTestApp, id string) (int, string, u
 		t.Fatal(err)
 	}
 	return response.StatusCode, result.State, result.Task
-}
-
-func TestUploadVerificationRecoversLocalSavedOriginal(t *testing.T) {
-	a := newUploadTestApp(t, nil)
-	data := uploadTestJPEG(t, color.RGBA{180, 40, 80, 255})
-	p := a.prepare(t, "local", "saved.jpg", len(data))
-	response, _ := a.request(t, http.MethodPut, p.URL, data)
-	if response.StatusCode != 200 {
-		t.Fatal(response.StatusCode)
-	}
-	// Discard the PUT reply: only the original preparation is known to the caller.
-	for range 2 {
-		code, state, current := verifyUploadTest(t, a, p.Task.ID)
-		if code != 200 || state != "saved" || !current.Saved || current.ID != p.Task.ID {
-			t.Fatalf("verification %d %s %+v", code, state, current)
-		}
-	}
-	if a.wait(t, p.Task.ID).Phase != "done" {
-		t.Fatal("saved photo did not finish")
-	}
-	stored, err := os.ReadFile(filepath.Join(a.cfg.PhotosDir, "saved.jpg"))
-	if err != nil || !bytes.Equal(stored, data) {
-		t.Fatal("original changed")
-	}
-	if n, _ := a.store.countOK(); n != 1 {
-		t.Fatalf("indexed %d photos", n)
-	}
 }
 
 func TestUploadVerificationReadsS3BeyondWaitingTask(t *testing.T) {
@@ -124,51 +95,56 @@ func TestUploadVerificationKeepsS3CollisionDistinctFromCompletion(t *testing.T) 
 }
 
 func TestUploadStreamInterruptionAllowsNewTransferAndPublishesNoPartialFile(t *testing.T) {
-	a := newUploadTestApp(t, nil)
+	f := newFakeS3(t, "family")
+	a := newUploadTestApp(t, f)
 	data := uploadTestJPEG(t, color.RGBA{80, 180, 40, 255})
-	p := a.prepare(t, "local", "interrupted.jpg", len(data))
+	p := a.prepare(t, "s3-1", "interrupted.jpg", len(data))
 	reader, writer := io.Pipe()
-	request, _ := http.NewRequest(http.MethodPut, a.server.URL+p.URL, reader)
+	request, _ := http.NewRequest(http.MethodPut, p.URL, reader)
 	request.ContentLength = int64(len(data))
-	request.AddCookie(a.cookie)
+	for name, value := range p.Headers {
+		request.Header.Set(name, value)
+	}
 	go func() { _, _ = writer.Write(data[:len(data)/2]); _ = writer.Close() }()
 	response, _ := http.DefaultClient.Do(request)
 	if response != nil {
 		response.Body.Close()
 	}
-	current := a.wait(t, p.Task.ID)
-	if current.Saved || current.Retryable || !current.TransferRetryable || current.Code != "transfer_failed" {
-		t.Fatalf("failed transfer %+v", current)
+	code, state, task := verifyUploadTest(t, a, p.Task.ID)
+	if code != 200 || state != "absent" || task.Saved || !task.TransferRetryable {
+		t.Fatalf("partial object verification %d %s %+v", code, state, task)
 	}
-	code, state, _ := verifyUploadTest(t, a, p.Task.ID)
-	if code != 200 || state != "absent" {
-		t.Fatalf("verification %d %s", code, state)
+	next := a.prepare(t, "s3-1", "interrupted.jpg", len(data))
+	if putUpload(t, next.URL, next.Headers, data) != 200 {
+		t.Fatal("retry transfer failed")
 	}
-	if _, err := os.Stat(filepath.Join(a.cfg.PhotosDir, "interrupted.jpg")); !os.IsNotExist(err) {
-		t.Fatal("partial original was published")
+	verifyUploadTest(t, a, next.Task.ID)
+	if a.wait(t, next.Task.ID).Phase != "done" {
+		t.Fatal("retry processing failed")
 	}
-	next := a.prepare(t, "local", "interrupted.jpg", len(data))
-	response, _ = a.request(t, http.MethodPut, next.URL, data)
-	if response.StatusCode != 200 || a.wait(t, next.Task.ID).Phase != "done" {
-		t.Fatal("new transfer failed")
-	}
-	stored, err := os.ReadFile(filepath.Join(a.cfg.PhotosDir, "interrupted.jpg"))
-	if err != nil || !bytes.Equal(stored, data) {
+	f.mu.Lock()
+	stored := f.objects["interrupted.jpg"]
+	f.mu.Unlock()
+	if !bytes.Equal(stored, data) {
 		t.Fatal("recovered original mismatch")
 	}
 }
 
-func TestUploadVerificationRejectsInvalidLocalImage(t *testing.T) {
-	a := newUploadTestApp(t, nil)
+func TestUploadVerificationRejectsInvalidS3ImageFromGallery(t *testing.T) {
+	f := newFakeS3(t, "family")
+	a := newUploadTestApp(t, f)
 	data := []byte("not a jpeg")
-	p := a.prepare(t, "local", "invalid.jpg", len(data))
-	response, _ := a.request(t, http.MethodPut, p.URL, data)
-	if response.StatusCode != 400 {
-		t.Fatal("invalid image accepted")
+	p := a.prepare(t, "s3-1", "invalid.jpg", len(data))
+	if putUpload(t, p.URL, p.Headers, data) != 200 {
+		t.Fatal("fixture rejected storage write")
 	}
-	code, state, current := verifyUploadTest(t, a, p.Task.ID)
-	if code != 200 || state != "rejected" || current.Saved || current.TransferRetryable {
-		t.Fatalf("invalid image %d %s %+v", code, state, current)
+	verifyUploadTest(t, a, p.Task.ID)
+	current := a.wait(t, p.Task.ID)
+	if current.Phase != "error" || !current.Saved || current.TransferRetryable || current.Retryable {
+		t.Fatalf("invalid image %+v", current)
+	}
+	if n, _ := a.store.countOK(); n != 0 {
+		t.Fatal("malformed image entered the gallery")
 	}
 }
 

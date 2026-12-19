@@ -36,7 +36,7 @@ func TestQueryScale(t *testing.T) {
 			root, data := t.TempDir(), t.TempDir()
 			sources := newSourceSet(&localPhotoSource{root: root})
 			thumbs := newThumbCache(filepath.Join(data, "thumbs"), filepath.Join(data, "wallpapers"), sources, 1)
-			sc := newScanner(config{PhotosDir: root, DataDir: data, ScanEvery: time.Hour}, st, thumbs, sources)
+			sc := newScanner(config{DataDir: data, ScanEvery: time.Hour}, st, thumbs, sources)
 			server := httptest.NewServer(newRouter(st, sc, thumbs, sources, "Asia/Shanghai", testGate()))
 			t.Cleanup(server.Close)
 			client := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{MaxIdleConns: 10, MaxIdleConnsPerHost: 10}}

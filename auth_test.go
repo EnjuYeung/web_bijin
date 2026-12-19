@@ -43,7 +43,7 @@ func testAppWithGate(t *testing.T, gate *authGate) (*httptest.Server, *store, st
 	}
 	sources := newSourceSet(&localPhotoSource{root: photos})
 	th := newThumbCache(filepath.Join(data, "thumbs"), filepath.Join(data, "wallpapers"), sources, 1)
-	sc := newScanner(config{PhotosDir: photos, DataDir: data, ScanEvery: time.Hour, MaxPixels: 64_000_000}, st, th, sources)
+	sc := newScanner(config{DataDir: data, ScanEvery: time.Hour, MaxPixels: 64_000_000}, st, th, sources)
 	h := newRouter(st, sc, th, sources, "Asia/Shanghai", gate)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
@@ -564,7 +564,6 @@ func TestLoadSessionKeyPersists(t *testing.T) {
 func TestLoadConfigRequiresAuth(t *testing.T) {
 	t.Setenv("AUTH_USER", "")
 	t.Setenv("AUTH_PASS", "")
-	t.Setenv("PHOTOS_DIR", t.TempDir())
 	t.Setenv("DATA_DIR", t.TempDir())
 	if _, err := loadConfig(); err == nil {
 		t.Fatal("expected missing auth error")

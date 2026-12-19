@@ -118,6 +118,7 @@ func (s *scanner) run(ctx context.Context) {
 	s.mu.Unlock()
 
 	err := s.walk(ctx)
+	service.log(s.photos.thumbs.generation.use())
 
 	s.mu.Lock()
 	s.state.Scanning = false

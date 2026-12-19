@@ -11,18 +11,15 @@ import (
 )
 
 type config struct {
-	Listen    string
-	PhotosDir string
-	DataDir   string
-	TZ        string
-	AuthUser  string
-	AuthPass  string
+	Listen   string
+	DataDir  string
+	TZ       string
+	AuthUser string
+	AuthPass string
 	// TwoStepKey is the decoded AUTH_TWO_STEP_SECRET; empty: password only.
 	TwoStepKey []byte
 	ScanEvery  time.Duration
 	MaxPixels  int64
-	// PhotosHostDir is only shown on the settings page; Compose does the mount.
-	PhotosHostDir string
 	// ThumbWorkers is how many images are read and decoded at once.
 	ThumbWorkers int
 	// EventsListen is the storage notification listener (empty: off); it must
@@ -34,15 +31,13 @@ type config struct {
 func loadConfig() (config, error) {
 	cfg := config{
 		Listen:    envOr("LISTEN", ":5001"),
-		PhotosDir: envOr("PHOTOS_DIR", "/photos"),
 		DataDir:   envOr("DATA_DIR", "/data"),
 		TZ:        envOr("TZ", "Asia/Shanghai"),
 		AuthUser:  strings.TrimSpace(os.Getenv("AUTH_USER")),
 		AuthPass:  strings.TrimSpace(os.Getenv("AUTH_PASS")),
-		ScanEvery: 2 * time.Minute,
+		ScanEvery: 30 * time.Minute,
 		MaxPixels: defaultMaxPixels,
 
-		PhotosHostDir: strings.TrimSpace(os.Getenv("PHOTOS_HOST_DIR")),
 		// Decoding one image keeps a core busy; leave the rest for requests.
 		ThumbWorkers: max(1, runtime.GOMAXPROCS(0)*2/3),
 		EventsListen: strings.TrimSpace(os.Getenv("EVENTS_LISTEN")),
@@ -54,15 +49,10 @@ func loadConfig() (config, error) {
 	if !strings.Contains(cfg.Listen, ":") {
 		cfg.Listen = ":" + cfg.Listen
 	}
-	photos, err := filepath.Abs(cfg.PhotosDir)
-	if err != nil {
-		return cfg, fmt.Errorf("photos dir: %w", err)
-	}
 	data, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
 		return cfg, fmt.Errorf("data dir: %w", err)
 	}
-	cfg.PhotosDir = photos
 	cfg.DataDir = data
 	if cfg.AuthUser == "" || cfg.AuthPass == "" {
 		return cfg, fmt.Errorf("AUTH_USER and AUTH_PASS must be set")

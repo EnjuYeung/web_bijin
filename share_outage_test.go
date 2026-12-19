@@ -17,19 +17,17 @@ func TestStaleShareRequestKeepsNewerShare(t *testing.T) {
 	h := newShareHarness(t, map[string][]byte{"a.jpg": tinyJPEG(32, 24)})
 	p := h.photo(t, "a.jpg")
 	before := shareState(t, h.srv, h.cookie, p.ID)
-	controlled := &shareControlledSource{localPhotoSource: &localPhotoSource{root: h.root}}
-	h.sources.local = controlled
 	started := make(chan struct{})
 	resume := make(chan struct{})
 	finished := make(chan int, 1)
-	controlled.hook = func() {
+	onShareHEAD(h.fake, func() {
 		close(started)
 		select {
 		case <-resume:
 		case <-time.After(10 * time.Second):
 			t.Error("stale request was not released")
 		}
-	}
+	})
 	go func() {
 		res, _ := shareRequest(t, h.srv, h.cookie, "POST", fmt.Sprintf("/api/photos/%d/share", p.ID), map[string]any{"version": before.Version, "generation": before.Generation}, nil)
 		finished <- res.StatusCode
@@ -39,9 +37,7 @@ func TestStaleShareRequestKeepsNewerShare(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("read did not start")
 	}
-	controlled.mu.Lock()
-	controlled.hook = nil
-	controlled.mu.Unlock()
+	onShareHEAD(h.fake, nil)
 	if err := os.WriteFile(filepath.Join(h.root, "a.jpg"), tinyJPEG(120, 70), 0o644); err != nil {
 		close(resume)
 		t.Fatal(err)
@@ -135,11 +131,11 @@ func TestMissingPhotoFolderKeepsPhoto(t *testing.T) {
 		t.Fatal(err)
 	}
 	outage, _ := shareRequest(t, h.srv, nil, "GET", link.Path, nil, nil)
-	result := h.sc.photos.SyncKey(context.Background(), "a.jpg")
+	result := h.sc.photos.SyncKey(context.Background(), storageKeyPrefix(1)+"a.jpg")
 	if err := os.Rename(away, h.root); err != nil {
 		t.Fatal(err)
 	}
-	_, indexed, _ := h.st.getBySourceKey("a.jpg")
+	_, indexed, _ := h.st.getBySourceKey(storageKeyPrefix(1) + "a.jpg")
 	back, _ := shareRequest(t, h.srv, nil, "GET", link.Path, nil, nil)
 	if outage.StatusCode != 503 || result.Missing || !result.Retryable || !indexed || back.StatusCode != 200 {
 		t.Fatalf("folder away: link=%d missing=%v retryable=%v indexed=%v; back: link=%d",

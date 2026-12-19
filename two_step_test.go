@@ -136,7 +136,6 @@ func TestParseTwoStepSecret(t *testing.T) {
 func TestLoadConfigTwoStepSecret(t *testing.T) {
 	t.Setenv("AUTH_USER", "juen")
 	t.Setenv("AUTH_PASS", "secret")
-	t.Setenv("PHOTOS_DIR", t.TempDir())
 	t.Setenv("DATA_DIR", t.TempDir())
 	t.Setenv("AUTH_TWO_STEP_SECRET", "")
 	cfg, err := loadConfig()

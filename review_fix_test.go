@@ -68,51 +68,57 @@ func fixSetup(t *testing.T) (*store, *fixSource, *thumbCache, *scanner) {
 	th := newThumbCache(t.TempDir(), t.TempDir(), src, 1)
 	return st, src, th, newScanner(config{MaxPixels: 64_000_000}, st, th, newSourceSet(src))
 }
-func TestFixReadFailurePreservesPhotoAndRetries(t *testing.T) {
+func TestFixConfirmedReplacementHidesPreviousVersionAndRetries(t *testing.T) {
 	st, src, th, sc := fixSetup(t)
 	sc.run(context.Background())
 	old, _, _ := st.getBySourceKey("a.jpg")
-	before, _ := os.ReadFile(th.path(old))
+	oldPath := testThumbPath(th, old)
+	before, err := os.ReadFile(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	src.object.Version = "v2"
 	src.fail = true
 	sc.run(context.Background())
 	got, _, _ := st.getByID(old.ID)
-	if got.SourceVersion != "v1" || got.Broken || sc.snapshot().Ready != 1 || sc.snapshot().LastErr == "" || sc.snapshot().Failed != 1 {
-		t.Fatalf("lost visible state: %+v %+v", got, sc.snapshot())
+	if photoVisible(got) || sc.snapshot().Ready != 0 || sc.snapshot().LastErr == "" || sc.snapshot().Failed != 1 {
+		t.Fatalf("old version still visible or missing error: %+v %+v", got, sc.snapshot())
 	}
-	after, _ := os.ReadFile(th.path(old))
+	after, _ := os.ReadFile(oldPath)
 	if !bytes.Equal(before, after) {
-		t.Fatal("old thumbnail changed")
+		t.Fatal("old bytes changed during retention")
 	}
 	src.fail = false
 	src.data = fixtureJPEG(color.RGBA{100, 50, 200, 255})
 	sc.run(context.Background())
 	got, _, _ = st.getByID(old.ID)
-	after, err := os.ReadFile(th.path(got))
+	after, err = os.ReadFile(testThumbPath(th, got))
 	if err != nil || got.SourceVersion != "v2" || bytes.Equal(before, after) || sc.snapshot().LastErr != "" {
 		t.Fatalf("retry failed: %v %+v", err, got)
 	}
-	if _, err := os.Stat(th.path(old)); !os.IsNotExist(err) {
-		t.Fatal("obsolete cache retained")
-	}
 }
+
 func TestFixThumbnailWriteFailureRetries(t *testing.T) {
 	st, src, th, sc := fixSetup(t)
 	sc.run(context.Background())
 	old, _, _ := st.getBySourceKey("a.jpg")
 	src.object.Version = "v2"
 	src.data = fixtureJPEG(color.RGBA{100, 50, 200, 255})
-	next := old
-	next.SourceVersion = "v2"
-	if err := os.Mkdir(th.path(next), 0700); err != nil {
+	if err := os.Rename(th.files.dir, th.files.dir+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(th.files.dir, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	sc.run(context.Background())
 	got, _, _ := st.getByID(old.ID)
-	if got.SourceVersion != "v1" || !th.exists(old) || sc.snapshot().LastErr == "" {
-		t.Fatal("failed write committed")
+	if photoVisible(got) || sc.snapshot().LastErr == "" {
+		t.Fatal("failed write made a photo visible")
 	}
-	if err := os.Remove(th.path(next)); err != nil {
+	if err := os.Remove(th.files.dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(th.files.dir+".saved", th.files.dir); err != nil {
 		t.Fatal(err)
 	}
 	sc.run(context.Background())
@@ -121,6 +127,7 @@ func TestFixThumbnailWriteFailureRetries(t *testing.T) {
 		t.Fatal("write did not recover")
 	}
 }
+
 func TestFixCorruptImageSkippedUntilVersionChanges(t *testing.T) {
 	for _, kind := range []string{"invalid", "truncated"} {
 		t.Run(kind, func(t *testing.T) {
@@ -154,7 +161,7 @@ func TestFixCorruptImageSkippedUntilVersionChanges(t *testing.T) {
 }
 func TestFixConcurrentMissingThumbnailAndCancelledWait(t *testing.T) {
 	st, src, th, sc := fixSetup(t)
-	p := photo{ID: 1, RelPath: "a.jpg", SourceVersion: "v1", Width: 128, Height: 96}
+	p := photo{ID: 1, RelPath: "a.jpg", SourceVersion: "v1", Size: int64(len(src.data)), Width: 128, Height: 96}
 	if _, err := st.upsert(p); err != nil {
 		t.Fatal(err)
 	}
@@ -195,49 +202,44 @@ func TestFixPasswordChangeRevokesCookie(t *testing.T) {
 	}
 }
 func TestFixCacheTracksSourceVersion(t *testing.T) {
-	st, src, _, sc := fixSetup(t)
+	st, src, th, sc := fixSetup(t)
 	sc.run(context.Background())
 	p, _, _ := st.getBySourceKey("a.jpg")
-	oldItem := makePhotoItem(p, "Asia/Shanghai")
-	request := func(original bool, etag string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", "/image", nil)
+	first := makePhotoItem(p, "Asia/Shanghai")
+	request := func(query, etag string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/image?"+query, nil)
 		r.SetPathValue("id", fmt.Sprint(p.ID))
 		r.Header.Set("If-None-Match", etag)
 		w := httptest.NewRecorder()
-		if original {
-			handleOriginal(w, r, st, src)
-		} else {
-			handleThumb(w, r, sc.photos)
-		}
+		handleThumb(w, r, sc.photos)
 		return w
 	}
-	for _, original := range []bool{false, true} {
-		old := request(original, "")
-		if old.Code != 200 {
-			t.Fatal(old.Code)
-		}
-		if got := request(original, old.Header().Get("ETag")); got.Code != 304 {
-			t.Fatal("unchanged image not validated")
-		}
-		src.object.Version += "-updated"
-		sc.run(context.Background())
-		got := request(original, old.Header().Get("ETag"))
-		// Thumbnail URLs carry the version and may be cached for good; a
-		// streamed original keeps its URL and must be revalidated.
-		cache := "private, max-age=31536000, immutable"
-		if original {
-			cache = "private, no-cache"
-		}
-		if got.Code != 200 || got.Header().Get("ETag") == old.Header().Get("ETag") || got.Header().Get("Cache-Control") != cache {
-			t.Fatal("stale cached response")
-		}
+	oldQuery := "v=" + photoVersion(p)
+	old := request(oldQuery, "")
+	if old.Code != 200 || old.Header().Get("Cache-Control") != "private, "+derivativeCache {
+		t.Fatal(old.Code)
 	}
+	etag := old.Header().Get("ETag")
+	if got := request(oldQuery, etag); got.Code != 304 {
+		t.Fatal("unchanged thumbnail not validated")
+	}
+	older, err := st.currentThumb(p.ID, p.SourceVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.object.Version += "-updated"
+	src.data = fixtureJPEG(color.RGBA{180, 50, 10, 255})
+	sc.run(context.Background())
 	p, _, _ = st.getByID(p.ID)
-	item := makePhotoItem(p, "Asia/Shanghai")
-	if oldItem.Thumb == item.Thumb || oldItem.Src == item.Src {
-		t.Fatal("URLs did not change")
+	got := request(oldQuery, etag)
+	if got.Code != 200 || got.Header().Get("ETag") == etag || got.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatal("old address returned stale cache headers")
+	}
+	if first.Src == makePhotoItem(p, "Asia/Shanghai").Src || !th.files.ready(older) {
+		t.Fatal("original version did not move or retained bytes were lost")
 	}
 }
+
 func TestFixS3BodyCancellationAndSingleRead(t *testing.T) {
 	for _, stall := range []bool{false, true} {
 		t.Run(fmt.Sprint(stall), func(t *testing.T) {
@@ -325,7 +327,7 @@ func TestFixOrientationAndPixelLimit(t *testing.T) {
 	src.data = append(append(append([]byte{}, src.data[:2]...), app1...), src.data[2:]...)
 	sc.run(context.Background())
 	p, _, _ := st.getBySourceKey("a.jpg")
-	b, err := os.ReadFile(th.path(p))
+	b, err := os.ReadFile(testThumbPath(th, p))
 	if err != nil {
 		t.Fatal(err)
 	}

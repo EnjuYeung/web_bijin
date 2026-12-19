@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -147,8 +146,7 @@ func TestBatchSharingFailureRetrySingleIntentAndIdempotence(t *testing.T) {
 func TestBatchSharingCancelSingleTaskAndRestart(t *testing.T) {
 	h := newShareHarness(t, map[string][]byte{"A/a.jpg": tinyJPEG(20, 16), "A/b.jpg": tinyJPEG(16, 20)})
 	blocked, release := make(chan struct{}), make(chan struct{})
-	controlled := &shareControlledSource{localPhotoSource: &localPhotoSource{root: h.root}, hook: func() { close(blocked); <-release }}
-	h.sources.local = controlled
+	onShareHEAD(h.fake, func() { close(blocked); <-release })
 	b := prepareBatch(t, h, "open", "A")
 	running := startBatch(t, h, b)
 	<-blocked
@@ -170,7 +168,7 @@ func TestBatchSharingCancelSingleTaskAndRestart(t *testing.T) {
 		}
 	}
 	// Reopen the actual SQLite database after a persisted partial attempt.
-	h.sources.local = &localPhotoSource{root: h.root}
+	onShareHEAD(h.fake, nil)
 	retry := batchCall(t, h, "POST", "/api/share-batches/"+b.ID+"/retry", map[string]any{"revision": running.Revision})
 	done := waitBatch(t, h, retry.ID)
 	if done.Succeeded != 2 {
@@ -288,7 +286,7 @@ func TestBatchSharingOldAttemptCannotCommitOrInterruptRetry(t *testing.T) {
 	if _, err := h.st.db.Exec("UPDATE share_batches SET status='running',revision=2 WHERE id=?", b.ID); err != nil {
 		t.Fatal(err)
 	}
-	a := &batchAPI{share: newShareAPI(h.st, h.sources, t.TempDir()), now: time.Now}
+	a := &batchAPI{share: newShareAPI(h.st, h.sources), now: time.Now}
 	before, err := h.st.readBatch(b.ID, batchAll)
 	if err != nil {
 		t.Fatal(err)
@@ -308,13 +306,21 @@ func TestBatchSharingOldAttemptCannotCommitOrInterruptRetry(t *testing.T) {
 	}
 	h.st.db.Exec("UPDATE share_batches SET status='cancelled' WHERE id=?", b.ID)
 }
-func TestBatchSharingMergedLocalAndS3Sources(t *testing.T) {
+func TestBatchSharingMergedS3Sources(t *testing.T) {
 	f, st, th, sc := s3Harness(t, 2, nil)
-	local := &localPhotoSource{root: t.TempDir()}
-	sc.sources.local = local
-	os.MkdirAll(filepath.Join(local.root, "A"), 0755)
+	other := newFakeS3(t, "other")
+	cfg := other.config()
+	cfg.ID = 0
+	if _, err := st.saveStorage(cfg); err != nil {
+		t.Fatal(err)
+	}
+	list, err := st.listStorages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.sources.useStorages(list)
 	a, b := tinyJPEG(12, 16), tinyJPEG(16, 12)
-	os.WriteFile(filepath.Join(local.root, "A/a.jpg"), a, 0644)
+	other.put("A/a.jpg", a)
 	f.put("A/a.jpg", b)
 	sc.run(context.Background())
 	srv := httptest.NewServer(newRouter(st, sc, th, sc.sources, "Asia/Shanghai", testGate()))
@@ -346,18 +352,16 @@ func TestBatchSharingPermitAndResultRollbackTogether(t *testing.T) {
 	h := newShareHarness(t, map[string][]byte{"A/a.jpg": tinyJPEG(12, 12)})
 	b := prepareBatch(t, h, "open", "A")
 	h.st.db.Exec("UPDATE share_batches SET status='running',revision=1 WHERE id=?", b.ID)
-	a := &batchAPI{share: newShareAPI(h.st, h.sources, t.TempDir()), now: time.Now}
+	a := &batchAPI{share: newShareAPI(h.st, h.sources), now: time.Now}
 	selected, err := h.st.readBatch(b.ID, batchAll)
 	if err != nil {
 		t.Fatal(err)
 	}
 	it := selected.Items[0]
-	snap, err := a.share.snapshot(context.Background(), it.Photo)
+	fresh, err := a.prepareItem(context.Background(), "open", it)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer snap.file.Close()
-	fresh := photoShare{Token: strings.Repeat("A", 43), SourceKey: it.Photo.sourceKey(), SourceVersion: it.Photo.SourceVersion, Scope: snap.scope, Digest: snap.digest, MIME: snap.mime, Extension: snap.extension, Size: snap.size}
 	_, err = h.st.db.Exec(`CREATE TRIGGER batch_result_failure BEFORE UPDATE OF status ON share_batch_items WHEN NEW.status='success' BEGIN SELECT RAISE(ABORT,'fixture result failure'); END;`)
 	if err != nil {
 		t.Fatal(err)

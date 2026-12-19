@@ -539,9 +539,23 @@ func TestQueryOrderEvictionRebuildsSameCursor(t *testing.T) {
 // reshuffled by sharing a photo.
 func TestShareChangesOnlySharedIndex(t *testing.T) {
 	st := queryStore(t)
+	f := newFakeS3(t, "jan")
+	cfg := f.config()
+	cfg.ID = 0
+	var err error
+	cfg.ID, err = st.saveStorage(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var photos []photo
 	for i := 0; i < 5; i++ {
-		photos = append(photos, queryPhoto(t, st, fmt.Sprintf("a/%d.jpg", i), int64(i)))
+		name := fmt.Sprintf("a/%d.jpg", i)
+		p := photo{SourceKey: storageKeyPrefix(cfg.ID) + name, RelPath: name, MtimeUnix: int64(i), SourceVersion: "test", Width: 12, Height: 16}
+		p.ID, err = st.upsert(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		photos = append(photos, p)
 	}
 	full, err := st.photoIndex()
 	if err != nil || len(full.ids) != 5 || full.shared || len(full.albums["a"]) != 5 {
@@ -560,7 +574,7 @@ func TestShareChangesOnlySharedIndex(t *testing.T) {
 	}
 	p := photos[2]
 	if _, err := st.saveShare(p, 0, photoShare{Token: "token", SourceKey: p.sourceKey(), SourceVersion: p.SourceVersion,
-		Scope: "local", Digest: "digest", MIME: "image/jpeg", Extension: "jpg", Size: p.Size}); err != nil {
+		Scope: storageScope(cfg), Digest: "digest", MIME: "image/jpeg", Extension: "jpg", Size: p.Size}); err != nil {
 		t.Fatal(err)
 	}
 	unchangedFull("sharing")

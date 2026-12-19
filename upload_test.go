@@ -15,17 +15,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
 
 type uploadTestApp struct {
-	server  *httptest.Server
-	store   *store
-	scanner *scanner
-	cfg     config
-	cookie  *http.Cookie
+	server    *httptest.Server
+	store     *store
+	scanner   *scanner
+	photosDir string
+	cookie    *http.Cookie
 }
 
 func newUploadTestApp(t *testing.T, fake *fakeS3) *uploadTestApp {
@@ -35,8 +34,8 @@ func newUploadTestApp(t *testing.T, fake *fakeS3) *uploadTestApp {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := config{PhotosDir: photos, DataDir: data, TZ: "Asia/Shanghai", MaxPixels: 1_000_000, ThumbWorkers: 2}
-	sources := newSourceSet(&localPhotoSource{root: photos})
+	cfg := config{DataDir: data, TZ: "Asia/Shanghai", MaxPixels: 1_000_000, ThumbWorkers: 2}
+	sources := newSourceSet(nil)
 	if fake != nil {
 		c := fake.config()
 		c.ID = 0
@@ -53,7 +52,7 @@ func newUploadTestApp(t *testing.T, fake *fakeS3) *uploadTestApp {
 	server := httptest.NewServer(newRouter(st, sc, thumbs, sources, cfg.TZ, gate))
 	t.Cleanup(func() { server.Close(); st.Close() })
 	t.Cleanup(sc.photos.later.Wait) // runs first: wallpapers put off finish
-	return &uploadTestApp{server, st, sc, cfg, &http.Cookie{Name: sessionCookie, Value: gate.sign(time.Now().Add(time.Hour).Unix())}}
+	return &uploadTestApp{server, st, sc, photos, &http.Cookie{Name: sessionCookie, Value: gate.sign(time.Now().Add(time.Hour).Unix())}}
 }
 
 func (a *uploadTestApp) request(t *testing.T, method, endpoint string, body []byte) (*http.Response, []byte) {
@@ -131,55 +130,41 @@ func (a *uploadTestApp) wait(t *testing.T, id string) uploadTask {
 	}
 }
 
-func TestUploadLocalFeedsExistingPhotoAndWallpaperWorkflow(t *testing.T) {
+func TestUploadLegacyLocalEntryRejectsWrites(t *testing.T) {
 	a := newUploadTestApp(t, nil)
-	data := uploadTestJPEG(t, color.RGBA{180, 80, 30, 255})
-	prepared := a.prepare(t, "local", "旅行/海边 日落.jpg", len(data))
-	res, body := a.request(t, http.MethodPut, prepared.URL, data)
-	if res.StatusCode != 200 {
-		t.Fatalf("local upload %d: %s", res.StatusCode, body)
+	res, data := a.request(t, http.MethodGet, "/api/upload-targets", nil)
+	if res.StatusCode != 200 || !bytes.Contains(data, []byte("\"targets\":[]")) {
+		t.Fatalf("local target still listed: %s", data)
 	}
-	task := a.wait(t, prepared.Task.ID)
-	if task.Phase != "done" || !task.Saved {
-		t.Fatalf("task: %+v", task)
+	req, _ := json.Marshal(uploadInput{Target: "local", Path: "旅行/海边 日落.jpg", Size: 10})
+	res, _ = a.request(t, http.MethodPost, "/api/uploads", req)
+	if res.StatusCode != 400 {
+		t.Fatal("local upload prepared")
 	}
-	saved, err := os.ReadFile(filepath.Join(a.cfg.PhotosDir, "旅行", "海边 日落.jpg"))
-	if err != nil || !bytes.Equal(saved, data) {
-		t.Fatalf("saved file mismatch: %v", err)
+	res, _ = a.request(t, http.MethodPut, "/api/uploads/legacy-id/local", []byte("0123456789"))
+	if res.StatusCode != 400 {
+		t.Fatal("legacy local PUT not refused")
 	}
-	// Readable like photos copied into the folder, not private to the app.
-	info, err := os.Stat(filepath.Join(a.cfg.PhotosDir, "旅行", "海边 日落.jpg"))
+	if entries, err := os.ReadDir(a.photosDir); err != nil || len(entries) != 0 {
+		t.Fatal("local directory changed")
+	}
+}
+
+func putUpload(t *testing.T, link string, headers map[string]string, data []byte) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPut, link, bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o644 {
-		t.Fatalf("saved file mode %v", info.Mode())
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
-	p, ok, err := a.store.getBySourceKey("旅行/海边 日落.jpg")
-	if err != nil || !ok || p.Broken || p.Width != 64 {
-		t.Fatalf("indexed photo: %+v %v", p, err)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !a.scanner.photos.thumbs.exists(p) {
-		t.Fatal("thumbnail missing")
-	}
-	walls, err := a.store.wallpapersOf(p.ID)
-	if err != nil || len(walls) == 0 {
-		t.Fatalf("wallpapers missing: %v", err)
-	}
-	res, _ = a.request(t, http.MethodGet, "/original/"+fmtID(p.ID), nil)
-	if res.StatusCode != 200 {
-		t.Fatal("uploaded original cannot be opened")
-	}
-	res, _ = a.request(t, http.MethodGet, "/v1/backgrounds/random?format=json", nil)
-	if res.StatusCode != 200 {
-		t.Fatal("uploaded photo not available to wallpaper API")
-	}
-	files, _ := os.ReadDir(a.cfg.PhotosDir)
-	for _, f := range files {
-		if strings.HasPrefix(f.Name(), ".bijin-upload-") {
-			t.Fatal("temporary upload file leaked")
-		}
-	}
+	res.Body.Close()
+	return res.StatusCode
 }
 
 func fmtID(id int64) string { return fmt.Sprintf("%d", id) }
@@ -206,7 +191,7 @@ func TestUploadRejectsChildFoldersAndInvalidPathsBeforeWriting(t *testing.T) {
 	if res.StatusCode != 400 {
 		t.Errorf("directory field status=%d", res.StatusCode)
 	}
-	if rows, _ := os.ReadDir(a.cfg.PhotosDir); len(rows) != 0 {
+	if rows, _ := os.ReadDir(a.photosDir); len(rows) != 0 {
 		t.Fatal("invalid request created files")
 	}
 }
@@ -248,58 +233,34 @@ func TestUploadAuthenticationAndOriginChecks(t *testing.T) {
 	}
 }
 
-func TestUploadLocalNeverOverwritesAndRejectsIncompleteData(t *testing.T) {
-	a := newUploadTestApp(t, nil)
-	data := uploadTestJPEG(t, color.RGBA{80, 110, 160, 255})
-	p := a.prepare(t, "local", "同名.jpg", len(data))
-	res, _ := a.request(t, http.MethodPut, p.URL, data)
-	if res.StatusCode != 200 {
-		t.Fatal("first upload failed")
-	}
-	if task := a.wait(t, p.Task.ID); task.Phase != "done" {
-		t.Fatal(task.Message)
-	}
-	duplicate := a.prepare(t, "local", "同名.jpg", len(data))
-	if duplicate.Task.Phase != "skipped" {
-		t.Fatal("existing file not skipped")
-	}
-	p = a.prepare(t, "local", "broken.jpg", len(data))
-	res, _ = a.request(t, http.MethodPut, p.URL, data[:len(data)/2])
-	if res.StatusCode != 400 {
-		t.Fatal("incomplete upload accepted")
-	}
-	if _, err := os.Stat(filepath.Join(a.cfg.PhotosDir, "broken.jpg")); !os.IsNotExist(err) {
-		t.Fatal("partial image published")
-	}
-	saved, _ := os.ReadFile(filepath.Join(a.cfg.PhotosDir, "同名.jpg"))
-	if !bytes.Equal(saved, data) {
-		t.Fatal("existing image changed")
-	}
-}
-
-func TestUploadLocalConcurrentCollisionHasOneWinner(t *testing.T) {
-	a := newUploadTestApp(t, nil)
+func TestUploadS3ConcurrentCollisionHasOneWinner(t *testing.T) {
+	f := newFakeS3(t, "family")
+	a := newUploadTestApp(t, f)
 	data := uploadTestJPEG(t, color.RGBA{90, 140, 50, 255})
-	first, second := a.prepare(t, "local", "并发.jpg", len(data)), a.prepare(t, "local", "并发.jpg", len(data))
-	var wg sync.WaitGroup
+	first := a.prepare(t, "s3-1", "并发.jpg", len(data))
+	second := a.prepare(t, "s3-1", "并发.jpg", len(data))
+	start := make(chan struct{})
+	status := make(chan int, 2)
 	for _, prepared := range []struct {
 		Task    uploadTask        `json:"task"`
 		URL     string            `json:"url"`
 		Headers map[string]string `json:"headers"`
 	}{first, second} {
-		wg.Add(1)
-		go func(link string) {
-			defer wg.Done()
-			res, _ := a.request(t, http.MethodPut, link, data)
-			if res.StatusCode != 200 {
-				t.Errorf("collision status %d", res.StatusCode)
-			}
-		}(prepared.URL)
+		go func() {
+			<-start
+			status <- putUpload(t, prepared.URL, prepared.Headers, data)
+		}()
 	}
-	wg.Wait()
-	x, y := a.wait(t, first.Task.ID), a.wait(t, second.Task.ID)
-	if !((x.Phase == "done" && y.Phase == "skipped") || (y.Phase == "done" && x.Phase == "skipped")) {
-		t.Fatalf("phases: %s %s", x.Phase, y.Phase)
+	close(start)
+	x, y := <-status, <-status
+	if !((x == 200 && y == 412) || (y == 200 && x == 412)) {
+		t.Fatalf("object collision %d %d", x, y)
+	}
+	for _, id := range []string{first.Task.ID, second.Task.ID} {
+		verifyUploadTest(t, a, id)
+	}
+	if left, right := a.wait(t, first.Task.ID), a.wait(t, second.Task.ID); !((left.Phase == "done" && right.Phase == "skipped") || (right.Phase == "done" && left.Phase == "skipped")) {
+		t.Fatalf("unexpected task states %s %s", left.Phase, right.Phase)
 	}
 	if count, _ := a.store.countOK(); count != 1 {
 		t.Fatalf("indexed %d copies", count)
@@ -309,7 +270,7 @@ func TestUploadLocalConcurrentCollisionHasOneWinner(t *testing.T) {
 func TestUploadLocalCannotFollowSymlinkOutsideRoot(t *testing.T) {
 	a := newUploadTestApp(t, nil)
 	outside := t.TempDir()
-	if err := os.Symlink(outside, filepath.Join(a.cfg.PhotosDir, "outside")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(a.photosDir, "outside")); err != nil {
 		t.Fatal(err)
 	}
 	body, _ := json.Marshal(uploadInput{Target: "local", Path: "outside/escape.jpg", Size: 10})
@@ -394,7 +355,7 @@ func TestUploadS3DoesNotReportCachedBrokenImageAsDone(t *testing.T) {
 	}
 	res.Body.Close()
 	// Model a storage notification arriving before the browser's completion.
-	src := a.scanner.sources.all()[1].Src.(*s3PhotoSource)
+	src := a.scanner.sources.all()[0].Src.(*s3PhotoSource)
 	object, err := src.Stat(context.Background(), "坏图.jpg")
 	if err != nil {
 		t.Fatal(err)

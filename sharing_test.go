@@ -3,9 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -18,7 +16,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +23,7 @@ import (
 )
 
 type shareHarness struct {
+	fake       *fakeS3
 	st         *store
 	sources    *sourceSet
 	sc         *scanner
@@ -56,6 +54,8 @@ func newShareHarness(t *testing.T, files map[string][]byte) *shareHarness {
 			t.Fatal(err)
 		}
 	}
+	h.fake = newFakeS3(t, "jan")
+	h.fake.diskRoot = h.root
 	h.start(t)
 	h.sc.run(context.Background())
 	t.Cleanup(func() { h.srv.Close(); h.st.Close() })
@@ -69,14 +69,58 @@ func (h *shareHarness) start(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.sources = newSourceSet(&localPhotoSource{root: h.root})
+	storages, err := h.st.listStorages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(storages) == 0 {
+		cfg := h.fake.config()
+		cfg.ID = 0
+		cfg.ID, err = h.st.saveStorage(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		storages = []s3Config{cfg}
+	}
+	h.sources = newSourceSet(nil)
+	h.sources.useStorages(storages)
 	h.thumbs = newThumbCache(filepath.Join(h.data, "thumbs"), filepath.Join(h.data, "wallpapers"), h.sources, 2)
-	h.sc = newScanner(config{PhotosDir: h.root, DataDir: h.data, MaxPixels: 64_000_000}, h.st, h.thumbs, h.sources)
+	h.sc = newScanner(config{DataDir: h.data, MaxPixels: 64_000_000}, h.st, h.thumbs, h.sources)
 	h.srv = httptest.NewServer(newRouter(h.st, h.sc, h.thumbs, h.sources, "Asia/Shanghai", testGate()))
 	h.cookie = loginCookie(t, h.srv, "juen", "secret")
 }
 
 func shareRequest(t *testing.T, srv *httptest.Server, cookie *http.Cookie, method, path string, body any, headers map[string]string) (*http.Response, []byte) {
+	t.Helper()
+	first, data := shareEntry(t, srv, cookie, method, path, body, headers)
+	if first.StatusCode != http.StatusFound || !strings.HasPrefix(path, "/i/") {
+		return first, data
+	}
+	dest, err := first.Location()
+	if err != nil || dest.Query().Get("X-Amz-Expires") != "300" ||
+		first.Header.Get("Cache-Control") != "no-store" || first.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("invalid share redirect: %v", err)
+	}
+	req, err := http.NewRequest(method, dest.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, out
+}
+
+func shareEntry(t *testing.T, srv *httptest.Server, cookie *http.Cookie, method, path string, body any, headers map[string]string) (*http.Response, []byte) {
 	t.Helper()
 	var raw []byte
 	if body != nil {
@@ -144,6 +188,9 @@ func shareChange(t *testing.T, srv *httptest.Server, cookie *http.Cookie, id int
 
 func (h *shareHarness) photo(t *testing.T, key string) photo {
 	t.Helper()
+	if !strings.HasPrefix(key, sourceKeyRoot) {
+		key = storageKeyPrefix(1) + key
+	}
 	p, ok, err := h.st.getBySourceKey(key)
 	if err != nil || !ok {
 		t.Fatalf("indexed %s: ok=%v err=%v", key, ok, err)
@@ -268,7 +315,7 @@ func TestSharingOriginalFormatsAndHTTP(t *testing.T) {
 		})
 	}
 	entries, err := os.ReadDir(filepath.Join(h.data, ".share-tmp"))
-	if err != nil || len(entries) != 0 {
+	if !os.IsNotExist(err) && (err != nil || len(entries) != 0) {
 		t.Fatal("original temporary files retained")
 	}
 }
@@ -371,8 +418,8 @@ func TestSharingSwapBeforeScanAndIDReuse(t *testing.T) {
 	}
 	h.sc.run(context.Background())
 	reused := h.photo(t, "a.jpg")
-	if reused.ID != p.ID {
-		t.Fatal("fixture did not exercise integer ID reuse")
+	if reused.ID == p.ID {
+		t.Fatal("photo ID was reused")
 	}
 	for _, path := range []string{first.Path, second.Path} {
 		res, _ = shareRequest(t, h.srv, nil, "GET", path, nil, nil)
@@ -400,113 +447,50 @@ func TestSharingSwapBeforeScanAndIDReuse(t *testing.T) {
 	}
 }
 
-type shareControlledSource struct {
-	*localPhotoSource
-	mu      sync.Mutex
-	hook    func()
-	chunk   int
-	offline bool
+func onShareHEAD(f *fakeS3, hook func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if hook == nil {
+		f.beforeServe = nil
+		return
+	}
+	var once sync.Once
+	f.beforeServe = func(r *http.Request) {
+		if r.Method == http.MethodHead && r.URL.Query().Get("X-Amz-Signature") == "" {
+			once.Do(hook)
+		}
+	}
 }
 
-func (s *shareControlledSource) Stat(ctx context.Context, key string) (sourceObject, error) {
-	s.mu.Lock()
-	offline := s.offline
-	s.mu.Unlock()
-	if offline {
-		return sourceObject{}, errors.New("storage temporarily offline")
-	}
-	return s.localPhotoSource.Stat(ctx, key)
-}
-func (s *shareControlledSource) OpenVersion(ctx context.Context, o sourceObject) (readSeekCloser, error) {
-	f, err := s.localPhotoSource.OpenVersion(ctx, o)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	hook, chunk := s.hook, s.chunk
-	s.mu.Unlock()
-	return &shareControlledReader{readSeekCloser: f, hook: hook, chunk: chunk}, nil
-}
-
-type shareControlledReader struct {
-	readSeekCloser
-	hook  func()
-	chunk int
-	once  sync.Once
-}
-
-func (r *shareControlledReader) Read(b []byte) (int, error) {
-	if r.chunk > 0 && len(b) > r.chunk {
-		b = b[:r.chunk]
-	}
-	n, err := r.readSeekCloser.Read(b)
-	if n > 0 && r.hook != nil {
-		r.once.Do(r.hook)
-	}
-	return n, err
-}
-
-func TestSharingSameMetadataSwapAndInterruptedRead(t *testing.T) {
+func TestSharingSameSizeAndTimestampReplacement(t *testing.T) {
 	a, b := tinyJPEG(32, 24), tinyJPEG(24, 32)
 	size := max(len(a), len(b))
 	a = append(a, make([]byte, size-len(a))...)
 	b = append(b, make([]byte, size-len(b))...)
-	for _, during := range []bool{false, true} {
-		t.Run(fmt.Sprint("during=", during), func(t *testing.T) {
-			h := newShareHarness(t, map[string][]byte{"a.jpg": a})
-			controlled := &shareControlledSource{localPhotoSource: &localPhotoSource{root: h.root}}
-			h.sources.local = controlled
-			first := h.share(t, "a.jpg")
-			path := filepath.Join(h.root, "a.jpg")
-			info, err := os.Stat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			swap := func() {
-				if err := os.WriteFile(path, b, 0o644); err != nil {
-					t.Error(err)
-				}
-				if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
-					t.Error(err)
-				}
-			}
-			if during {
-				controlled.mu.Lock()
-				controlled.hook, controlled.chunk = swap, 32
-				controlled.mu.Unlock()
-			} else {
-				swap()
-			}
-			res, _ := shareRequest(t, h.srv, nil, "GET", first.Path, nil, nil)
-			if res.StatusCode != 404 {
-				t.Fatal("same-metadata replacement leaked bytes")
-			}
-			controlled.mu.Lock()
-			controlled.hook = nil
-			controlled.mu.Unlock()
-			if err := os.WriteFile(path, a, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
-				t.Fatal(err)
-			}
-			res, _ = shareRequest(t, h.srv, nil, "GET", first.Path, nil, nil)
-			if res.StatusCode != 404 {
-				t.Fatal("old file restoration revived permission")
-			}
-		})
+	h := newShareHarness(t, map[string][]byte{"a.jpg": a})
+	first := h.share(t, "a.jpg")
+	path := filepath.Join(h.root, "a.jpg")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := shareEntry(t, h.srv, nil, "GET", first.Path, nil, nil)
+	if res.StatusCode != 404 {
+		t.Fatal("a changed source ETag kept the old permit")
+	}
+	if err := os.WriteFile(path, a, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, _ = shareEntry(t, h.srv, nil, "GET", first.Path, nil, nil)
+	if res.StatusCode != 404 {
+		t.Fatal("old bytes revived a retired permit")
 	}
 }
 
 func TestSharingStopDuringReadAndTemporaryFailure(t *testing.T) {
 	h := newShareHarness(t, map[string][]byte{"a.jpg": tinyJPEG(32, 24)})
-	controlled := &shareControlledSource{localPhotoSource: &localPhotoSource{root: h.root}}
-	h.sources.local = controlled
 	p := h.photo(t, "a.jpg")
 	first := h.share(t, "a.jpg")
-	controlled.mu.Lock()
-	controlled.offline = true
-	controlled.mu.Unlock()
+	h.fake.setDown(true)
 	res, _ := shareRequest(t, h.srv, nil, "GET", first.Path, nil, nil)
 	if res.StatusCode != 503 {
 		t.Fatal("temporary fault not reported")
@@ -514,23 +498,19 @@ func TestSharingStopDuringReadAndTemporaryFailure(t *testing.T) {
 	if current := shareState(t, h.srv, h.cookie, p.ID); !current.Active {
 		t.Fatal("temporary fault revoked permission")
 	}
-	controlled.mu.Lock()
-	controlled.offline = false
-	controlled.mu.Unlock()
+	h.fake.setDown(false)
 	res, _ = shareRequest(t, h.srv, nil, "GET", first.Path, nil, nil)
 	if res.StatusCode != 200 {
 		t.Fatal("temporary fault recovery")
 	}
-	controlled.mu.Lock()
-	controlled.hook = func() { shareChange(t, h.srv, h.cookie, p.ID, first, true) }
-	controlled.mu.Unlock()
+	onShareHEAD(h.fake, func() { shareChange(t, h.srv, h.cookie, p.ID, first, true) })
 	res, _ = shareRequest(t, h.srv, nil, "GET", first.Path, nil, nil)
 	if res.StatusCode != 404 {
 		t.Fatal("stopped during read still sent bytes")
 	}
 }
 
-func TestSharingS3ConditionalTransferAndPrivateDirectView(t *testing.T) {
+func TestSharingS3HeadAndPrivateDirectView(t *testing.T) {
 	f, st, th, sc := s3Harness(t, 2, func(c *s3Config) { c.DirectOriginal = true })
 	a, b := tinyJPEG(32, 24), tinyJPEG(24, 32)
 	f.put("a.jpg", a)
@@ -547,17 +527,15 @@ func TestSharingS3ConditionalTransferAndPrivateDirectView(t *testing.T) {
 		t.Fatal("private direct view changed")
 	}
 	shared := shareChange(t, srv, cookie, p.ID, shareState(t, srv, cookie, p.ID), false)
-	var matched atomic.Bool
-	f.mu.Lock()
-	f.beforeServe = func(r *http.Request) {
-		if r.Method == "GET" && r.Header.Get("If-Match") != "" {
-			matched.Store(true)
-		}
+	before := len(f.log())
+	entry, _ := shareEntry(t, srv, nil, "GET", shared.Path, nil, nil)
+	calls := f.log()[before:]
+	if entry.StatusCode != 302 || len(calls) != 1 || !strings.HasPrefix(calls[0], "HEAD /jan/a.jpg") {
+		t.Fatalf("app should issue one HEAD and no GET: %d, %v", entry.StatusCode, calls)
 	}
-	f.mu.Unlock()
 	res, got := shareRequest(t, srv, nil, "GET", shared.Path, nil, nil)
-	if res.StatusCode != 200 || sha256.Sum256(got) != sha256.Sum256(a) || res.Header.Get("Location") != "" || !matched.Load() {
-		t.Fatal("S3 share bypassed conditional application transfer")
+	if res.StatusCode != 200 || !bytes.Equal(got, a) {
+		t.Fatal("object storage did not deliver original bytes")
 	}
 	f.put("a.jpg", b)
 	res, _ = shareRequest(t, srv, nil, "GET", shared.Path, nil, nil)
@@ -654,7 +632,7 @@ func TestSharingFilteredPaginationAndWriteGate(t *testing.T) {
 
 // Keep the cancellation slot reusable even if cancellation races acquisition.
 func TestSharingCanceledReadDoesNotKeepSlot(t *testing.T) {
-	a := newShareAPI(nil, nil, t.TempDir())
+	a := newShareAPI(nil, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for i := 0; i < 20; i++ {
@@ -674,7 +652,7 @@ func TestSharingCanceledReadDoesNotKeepSlot(t *testing.T) {
 
 // Visitors holding every public slot do not keep the owner's copy waiting.
 func TestSharingVisitorsDoNotTakeOwnerSlots(t *testing.T) {
-	a := newShareAPI(nil, nil, t.TempDir())
+	a := newShareAPI(nil, nil)
 	for i := 0; i < cap(a.public); i++ {
 		release, err := a.public.acquire(context.Background())
 		if err != nil {
@@ -685,7 +663,7 @@ func TestSharingVisitorsDoNotTakeOwnerSlots(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	if _, err := a.public.acquire(ctx); err == nil {
-		t.Fatal("a third visitor got a slot")
+		t.Fatal("a visitor beyond the limit got a slot")
 	}
 	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -726,15 +704,15 @@ func TestSharingDelayedFirstCopyCannotTargetReimportedPhoto(t *testing.T) {
 	// generation can tell this delayed request from a newly chosen photo.
 	h.sc.run(context.Background())
 	reimported := h.photo(t, "a.jpg")
-	if reimported.ID != p.ID {
-		t.Fatal("fixture did not reuse photo id")
+	if reimported.ID == p.ID {
+		t.Fatal("photo ID was reused")
 	}
 	res, _ := shareRequest(t, h.srv, h.cookie, "POST", fmt.Sprintf("/api/photos/%d/share", p.ID), map[string]any{"version": before.Version, "generation": before.Generation}, nil)
-	if res.StatusCode != 409 {
+	if res.StatusCode != 404 {
 		t.Fatal("delayed copy shared a reimported photo")
 	}
-	current := shareState(t, h.srv, h.cookie, p.ID)
-	if current.Active || current.Generation <= before.Generation {
+	tombstone, err := h.st.shareForPhoto(p.ID)
+	if err != nil || tombstone.Token != "" || tombstone.Generation <= before.Generation {
 		t.Fatal("deletion lost the modification generation")
 	}
 	fresh := h.share(t, "a.jpg")

@@ -10,8 +10,7 @@ import (
 	"sync"
 )
 
-// settingsAPI serves the settings page. The local directory is read-only
-// information from .env; object storages are edited here and stored in SQLite.
+// settingsAPI manages the S3 sources stored in SQLite.
 type settingsAPI struct {
 	store   *store
 	scanner *scanner
@@ -82,13 +81,8 @@ func (a *settingsAPI) get(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := a.scanner.cfg
 	writeJSON(w, http.StatusOK, map[string]any{
-		"local": map[string]any{
-			"hostDir":      cfg.PhotosHostDir,
-			"containerDir": cfg.PhotosDir,
-			"photos":       counts[localSourceID].OK,
-			"broken":       counts[localSourceID].Broken,
-			"status":       status(localSourceID),
-		},
+		"service":    service.snapshot(),
+		"pool":       a.scanner.photos.thumbs.generation.use(),
 		"storages":   storages,
 		"scan":       a.scanner.snapshot(),
 		"scanEvery":  int(cfg.ScanEvery.Seconds()),
@@ -104,7 +98,7 @@ func (a *settingsAPI) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.ID = 0
-	a.save(w, s3Config(in), http.StatusCreated)
+	a.save(w, r, s3Config(in), http.StatusCreated)
 }
 
 func (a *settingsAPI) update(w http.ResponseWriter, r *http.Request) {
@@ -126,13 +120,22 @@ func (a *settingsAPI) update(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(c.SecretKey) == "" {
 		c.SecretKey = existing.SecretKey
 	}
-	a.save(w, c, http.StatusOK)
+	a.save(w, r, c, http.StatusOK)
 }
 
-func (a *settingsAPI) save(w http.ResponseWriter, c s3Config, code int) {
+func (a *settingsAPI) save(w http.ResponseWriter, r *http.Request, c s3Config, code int) {
 	c, err := c.normalize()
 	if err == nil {
 		err = checkClient(c)
+	}
+	if err == nil {
+		src, e := newS3PhotoSource(c)
+		if e == nil {
+			e = src.checkBrowserAccess(r.Context(), r.Header.Get("Origin"))
+		}
+		if e != nil {
+			err = invalid("浏览器无法直连对象存储，请核对公开地址、Region 和跨域配置")
+		}
 	}
 	if err != nil {
 		writeStorageError(w, err)
@@ -228,11 +231,20 @@ func checkClient(c s3Config) error {
 }
 
 func readStorageInput(w http.ResponseWriter, r *http.Request) (storageInput, bool) {
-	var in storageInput
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式不正确"})
-		return in, false
+	var body struct {
+		storageInput
+		Direct *bool `json:"directOriginal"`
 	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
+		return storageInput{}, false
+	}
+	if body.Direct != nil && !*body.Direct {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "原图只支持对象存储直连"})
+		return storageInput{}, false
+	}
+	in := body.storageInput
+	in.DirectOriginal = true
 	return in, true
 }
 

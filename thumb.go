@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"image"
-	"image/jpeg"
+
+	"github.com/gen2brain/webp"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,6 +21,8 @@ type thumbCache struct {
 	dir string
 	// wallDir holds the wallpapers, made from the same read as the thumbnail.
 	wallDir string
+	files   *derivativeFiles
+	store   *store
 	source  imageOpener
 	edge    int
 	// Separate limits bound spooled files and in-memory generation. Scanning,
@@ -32,7 +36,7 @@ type thumbCache struct {
 func newThumbCache(dir, wallDir string, source imageOpener, workers int) *thumbCache {
 	workers = max(1, workers)
 	spool, generation := newSlotLimits(workers)
-	return &thumbCache{dir: dir, wallDir: wallDir, source: source, edge: 720,
+	return &thumbCache{dir: dir, wallDir: wallDir, source: source, edge: 720, files: newDerivativeFiles(filepath.Dir(dir)),
 		spool: spool, generation: generation, workers: workers}
 }
 
@@ -40,9 +44,13 @@ func newThumbCache(dir, wallDir string, source imageOpener, workers int) *thumbC
 // and those kept for wallpapers put off. Call it before any processing; the
 // startup scan makes the wallpapers still missing.
 func (t *thumbCache) clearSpool() {
-	files, _ := filepath.Glob(filepath.Join(t.dir, ".source-*"))
-	for _, f := range files {
-		_ = os.Remove(f)
+	for _, dir := range []string{t.dir, t.files.temporary} {
+		for _, pattern := range []string{".source-*", "derivative-*"} {
+			files, _ := filepath.Glob(filepath.Join(dir, pattern))
+			for _, f := range files {
+				_ = os.Remove(f)
+			}
+		}
 	}
 }
 
@@ -58,33 +66,42 @@ func (t *thumbCache) path(p photo) string {
 	return filepath.Join(t.dir, fmt.Sprintf("%d-%s.jpg", p.ID, photoVersion(p)))
 }
 func (t *thumbCache) exists(p photo) bool {
-	info, err := os.Stat(t.path(p))
-	return err == nil && info.Mode().IsRegular()
+	ready, _ := t.thumbReady(p)
+	return ready
 }
 
-// remove deletes every cached file of a photo: thumbnails and wallpapers.
-func (t *thumbCache) remove(id int64) {
-	paths, _ := filepath.Glob(filepath.Join(t.dir, fmt.Sprintf("%d-*.jpg", id)))
-	walls, _ := filepath.Glob(filepath.Join(t.wallDir, fmt.Sprintf("%d-*.webp", id)))
-	for _, path := range append(paths, walls...) {
-		_ = os.Remove(path)
+func (t *thumbCache) thumbReady(p photo) (bool, error) {
+	d, err := t.store.currentThumb(p.ID, p.SourceVersion)
+	if err == nil {
+		return t.files.ready(d), nil
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	info, err := os.Stat(t.path(p))
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0, nil
 }
-func (t *thumbCache) removeOld(p, previous photo) {
-	if previous.ID == 0 {
-		return
+
+func (t *thumbCache) open(p photo) (*os.File, string, error) {
+	d, err := t.store.currentThumb(p.ID, p.SourceVersion)
+	if err == nil {
+		f, err := t.files.open(d)
+		return f, "image/webp", err
 	}
-	if t.path(previous) != t.path(p) {
-		_ = os.Remove(t.path(previous))
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, "", err
 	}
+	f, err := os.Open(t.path(p))
+	return f, "image/jpeg", err
 }
 
 // decoded is one fully read, valid and upright source image with its
 // thumbnail. The image stays available for the wallpapers.
 type decoded struct {
-	img   image.Image
-	thumb []byte
-	w, h  int
+	img    image.Image
+	thumb  []byte
+	w, h   int
+	tw, th int
 }
 
 // Caller holds a spool slot. Spooling to disk keeps remote I/O errors
@@ -93,10 +110,10 @@ func (t *thumbCache) readVersion(ctx context.Context, object sourceObject) (file
 	defer traceOf(ctx).fetched(time.Now())
 	ctx, cancel := context.WithTimeout(ctx, imageReadTimeout)
 	defer cancel()
-	if err := os.MkdirAll(t.dir, 0o755); err != nil {
+	if err := os.MkdirAll(t.files.temporary, 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.CreateTemp(t.dir, ".source-*")
+	f, err := os.CreateTemp(t.files.temporary, ".source-*")
 	if err != nil {
 		return nil, err
 	}
@@ -150,13 +167,13 @@ func (t *thumbCache) decodeVersion(ctx context.Context, f *os.File) (decoded, er
 		thumb = imaging.Resize(img, tw, th, imaging.Lanczos)
 	}
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, thumb, &jpeg.Options{Quality: 80}); err != nil {
+	if err := webp.Encode(&buf, thumb, thumbOptions); err != nil {
 		return decoded{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return decoded{}, err
 	}
-	return decoded{img: img, thumb: buf.Bytes(), w: w, h: h}, nil
+	return decoded{img: img, thumb: buf.Bytes(), w: w, h: h, tw: tw, th: th}, nil
 }
 
 // decodeImage decodes a whole spooled original and turns it upright.
@@ -181,14 +198,9 @@ func classifyDecodeError(err error) error {
 	}
 	return &invalidImageError{err}
 }
-func (t *thumbCache) save(p photo, b []byte) error {
-	tmp := t.path(p) + ".tmp"
-	defer os.Remove(tmp)
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, t.path(p))
-}
+
+var thumbOptions = webp.Options{Quality: 80, Method: 3}
+
 func fitEdge(w, h, edge int) (int, int) {
 	if w <= 0 || h <= 0 {
 		return edge, edge
@@ -203,4 +215,13 @@ func fitEdge(w, h, edge int) (int, int) {
 		return w, h
 	}
 	return max(1, w*edge/h), edge
+}
+
+func imageMIME(format string) string {
+	switch format {
+	case "jpeg", "gif", "png", "webp":
+		return "image/" + format
+	default:
+		return ""
+	}
 }

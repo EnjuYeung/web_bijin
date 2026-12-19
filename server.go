@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/json"
@@ -30,7 +29,8 @@ func newRouter(st *store, sc *scanner, thumbs *thumbCache, sources *sourceSet, t
 
 	mux := http.NewServeMux()
 	newUploadAPI(st, sc, sources).routes(mux, gate)
-	sharing := newShareAPI(st, sources, filepath.Join(filepath.Dir(thumbs.dir), ".share-tmp"))
+	sharing := newShareAPI(st, sources)
+	sharing.learnFormat = sc.photos.learnOriginalFormat
 	sharing.routes(mux, gate)
 	newBatchAPI(sharing).routes(mux, gate)
 	(&organizeAPI{store: st}).routes(mux, gate)
@@ -41,15 +41,15 @@ func newRouter(st *store, sc *scanner, thumbs *thumbCache, sources *sourceSet, t
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tz": tz})
 	}))
 	mux.Handle("GET /api/login-bg", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleLoginBg(w, r, st)
+		handleLoginBg(w, r, sc.photos)
 	}))
 	// Random wallpapers for other websites: public, and only screen-sized
 	// copies, never originals.
 	mux.Handle("GET /v1/backgrounds/random", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleRandomWallpaper(w, r, st)
+		handleRandomWallpaper(w, r, sc.photos)
 	}))
 	mux.Handle("GET /media/sha256/{prefix}/{name}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleWallpaperMedia(w, r, st, thumbs.wallDir)
+		sc.photos.serveWallpaperHash(w, r)
 	}))
 	mux.Handle("OPTIONS /v1/backgrounds/random", http.HandlerFunc(handleWallpaperPreflight))
 	mux.Handle("OPTIONS /media/sha256/{prefix}/{name}", http.HandlerFunc(handleWallpaperPreflight))
@@ -90,6 +90,9 @@ func newRouter(st *store, sc *scanner, thumbs *thumbCache, sources *sourceSet, t
 	})))
 	mux.Handle("GET /api/albums", gate.protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handleAlbums(w, r, st, sc, tz)
+	})))
+	mux.Handle("GET /thumb/sha256/{prefix}/{name}", gate.protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sc.photos.serveThumbHash(w, r)
 	})))
 	mux.Handle("GET /thumb/{id}", gate.protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handleThumb(w, r, sc.photos)
@@ -215,6 +218,10 @@ type photoItem struct {
 
 func makePhotoItem(p photo, tz string) photoItem {
 	date, year := formatDateInTZ(p.MtimeUnix, tz)
+	thumb := fmt.Sprintf("/thumb/%d?v=%s", p.ID, photoVersion(p))
+	if p.ThumbSHA != "" {
+		thumb = derivativeURL("/thumb", p.ThumbSHA)
+	}
 	return photoItem{
 		ID:      p.ID,
 		W:       p.Width,
@@ -223,7 +230,7 @@ func makePhotoItem(p photo, tz string) photoItem {
 		Title:   photoTitle(p.RelPath),
 		Format:  photoFormat(p.RelPath),
 		Size:    p.Size,
-		Thumb:   fmt.Sprintf("/thumb/%d?v=%s", p.ID, photoVersion(p)),
+		Thumb:   thumb,
 		Src:     fmt.Sprintf("/original/%d?v=%s", p.ID, photoVersion(p)),
 		Mtime:   p.MtimeUnix,
 		Date:    date,
@@ -289,16 +296,21 @@ func pickLimit(limit int) int {
 
 // handleLoginBg sends the login page to a random wallpaper of the screen's
 // shape, or of any shape when there is none; originals stay behind login.
-func handleLoginBg(w http.ResponseWriter, r *http.Request, st *store) {
+func handleLoginBg(w http.ResponseWriter, r *http.Request, photos *photoProcessor) {
 	profile := "desktop-3840"
 	if r.URL.Query().Get("orient") == "port" {
 		profile = "mobile-1440"
 	}
-	v, ok, err := st.randomWallpaper(wallFilter{profile: profile})
-	if err == nil && !ok {
-		v, ok, err = st.randomWallpaper(wallFilter{})
+	w.Header().Set("Cache-Control", "no-store")
+	v, ok, err := photos.pickWallpaper(wallFilter{profile: profile})
+	if (err == nil && !ok) || errors.Is(err, errDerivativeUnavailable) {
+		v, ok, err = photos.pickWallpaper(wallFilter{})
 	}
-	if err != nil || !ok {
+	if err != nil {
+		http.Error(w, "wallpaper unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -322,57 +334,65 @@ func handleThumb(w http.ResponseWriter, r *http.Request, photos *photoProcessor)
 		return
 	}
 	w.Header().Set("ETag", thumbnailETag(thumb.Photo))
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	if r.URL.Query().Get("v") == photoVersion(thumb.Photo) {
+		w.Header().Set("Cache-Control", "private, "+derivativeCache)
+	} else {
+		w.Header().Set("Cache-Control", "private, no-cache")
+	}
 	if thumb.NotModified {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Content-Type", thumb.MIME)
 	w.Header().Set("Content-Length", strconv.Itoa(len(thumb.Bytes)))
 	_, _ = w.Write(thumb.Bytes)
 }
 
-// originalLinker is implemented by sources that can send the browser straight
-// to object storage for an original.
-type originalLinker interface {
-	originalLink(ctx context.Context, key, version string) (link string, ok bool, err error)
-}
-
 func handleOriginal(w http.ResponseWriter, r *http.Request, st *store, source imageOpener) {
+	w.Header().Set("Cache-Control", "no-store")
 	p, ok := photoFromReq(w, r, st)
 	if !ok {
 		return
 	}
-	if linker, ok := source.(originalLinker); ok {
-		link, direct, err := linker.originalLink(r.Context(), p.sourceKey(), photoVersion(p))
-		if err != nil {
-			slog.Warn("presign original, streaming instead", "id", p.ID, "err", err)
-		} else if direct {
-			// The link stays valid well beyond an hour, so reopening a photo
-			// skips this request as well.
-			w.Header().Set("Cache-Control", "private, max-age=3600")
-			http.Redirect(w, r, link, http.StatusFound)
-			return
-		}
+	if !photoVisible(p) {
+		http.NotFound(w, r)
+		return
 	}
-	f, err := source.Open(r.Context(), p.sourceKey())
-	if isNotFound(err) || errors.Is(err, errSourceNotConfigured) {
+	sources, ok := source.(*sourceSet)
+	if !ok {
+		http.Error(w, "original temporarily unavailable", http.StatusBadGateway)
+		return
+	}
+	src, rel, err := sources.originalSource(p.sourceKey())
+	if errors.Is(err, errSourceNotConfigured) {
 		http.NotFound(w, r)
 		return
 	}
 	if err != nil {
-		// A storage that is down is not a missing photo.
-		if r.Context().Err() == nil {
-			slog.Warn("open original", "id", p.ID, "err", err)
-		}
-		http.Error(w, "original unavailable", http.StatusBadGateway)
+		http.Error(w, "original temporarily unavailable", http.StatusBadGateway)
 		return
 	}
-	defer f.Close()
-	etag := fmt.Sprintf(`"%d-%s-orig"`, p.ID, photoVersion(p))
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, no-cache")
-	http.ServeContent(w, r, filepath.Base(p.RelPath), time.Time{}, f)
+	if !src.matchesIndexedKey(p, rel) {
+		http.NotFound(w, r)
+		return
+	}
+	policy := privateOriginal
+	if r.URL.Query().Get("retry") != "" {
+		policy = freshPrivateOriginal
+	}
+	link, err := src.signOriginal(r.Context(), originalKey{rel: rel, version: photoVersion(p), versionID: p.VersionID, method: r.Method}, p.MIME, policy)
+	if err != nil || !sources.stillSource(p.sourceKey(), src) {
+		if err != nil && r.Context().Err() == nil {
+			service.add(func(t *serviceTotals) { t.SignFailures++ })
+			slog.Warn("sign private original", "photo", p.ID, "error_type", fmt.Sprintf("%T", err))
+		}
+		http.Error(w, "original temporarily unavailable", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Location", link)
+	w.WriteHeader(http.StatusFound)
 }
 
 func photoFromReq(w http.ResponseWriter, r *http.Request, st *store) (photo, bool) {
@@ -442,7 +462,8 @@ func withLog(next http.Handler) http.Handler {
 		start := time.Now()
 		lw := &statusWriter{ResponseWriter: w, code: 200}
 		next.ServeHTTP(lw, r)
-		if (strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health") || strings.HasPrefix(r.URL.Path, "/v1/") || lw.code >= 400 {
+		service.responded(r.URL.Path, lw.code)
+		if (strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health") || strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/i/") || strings.HasPrefix(r.URL.Path, "/original/") || lw.code >= 400 {
 			path := r.URL.Path
 			if strings.HasPrefix(path, "/i/") {
 				path = "/i/[share]"

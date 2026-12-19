@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 const photos = resolve("../photos"), output = resolve("../output");
+const galleryPUT = "http://127.0.0.1:18093/gallery/**";
 const prefix = () => "upload-recovery-" + Date.now() + "-" + Math.random().toString(16).slice(2, 7);
 const image = () => readFile(resolve(photos, "batch/01.jpg"));
 // Photos land at the storage root, so each test names its files uniquely.
@@ -10,7 +11,7 @@ async function open(page: Page) {
   expect((await page.request.post("/api/login", { data: { user: "ui-test", pass: "fixture-password" } })).status()).toBe(200);
   await expect.poll(async () => (await (await page.request.get("/api/photos?limit=1")).json()).status.scanning, { timeout: 90_000 }).toBe(false);
   await page.goto("/?view=upload"); await page.locator("#upload-target").click();
-  await page.getByRole("option", { name: "本地 · 本地照片目录", exact: true }).click();
+  await page.getByRole("option", { name: "测试图库", exact: true }).click();
 }
 async function add(page: Page, ...names: string[]) {
   const buffer = await image();
@@ -31,7 +32,6 @@ function counts(page: Page) {
 async function loseSavedPUT(route: Route, bytes: Buffer) {
   const response = await route.fetch({ postData: bytes });
   expect(response.status()).toBe(200);
-  expect((await response.json()).task.saved).toBe(true);
   await route.abort("failed");
 }
 test.beforeEach(async ({ page }) => {
@@ -40,14 +40,16 @@ test.beforeEach(async ({ page }) => {
 });
 test.afterEach(async ({ page }) => { expect((page as Page & { uploadErrors: string[] }).uploadErrors).toEqual([]); });
 
-test("recovery 01 saved local PUT with lost response finishes using its original task", async ({ page }) => {
+test("recovery 01 saved gallery PUT with lost response finishes using its original task", async ({ page }) => {
   const name = prefix() + "-已保存.jpg", buffer = await image(); await open(page);
   const count = counts(page);
-  await page.route("**/api/uploads/*/local", route => loseSavedPUT(route, buffer));
+  await page.route(galleryPUT, route => route.request().method() === "PUT" ? loseSavedPUT(route, buffer) : route.continue());
   await add(page, name); await page.locator("#upload-start").click();
   await expect(page.locator("#upload-list li")).toHaveAttribute("data-phase", "done", { timeout: 45_000 });
   expect(count).toEqual({ prepare: 1, put: 1, verify: 1, complete: 0 });
-  expect(await readFile(resolve(photos, name))).toEqual(buffer);
+  const result = await (await page.request.get("/api/photos?album=.")).json();
+  const photo = result.photos.find((item: { name: string }) => item.name === name);
+  expect(photo).toBeTruthy(); expect(await (await page.request.get(photo.src)).body()).toEqual(buffer);
   await page.screenshot({ path: resolve(output, "upload-recovery-saved-" + test.info().project.name + ".png") });
 });
 
@@ -57,7 +59,7 @@ for (const loss of ["put", "complete"]) test(`recovery S3 ${loss} response loss 
   expect(response.status()).toBe(201); const storage = (await response.json()).storage;
   try {
     await page.reload(); await page.locator("#upload-target").click();
-    await page.getByRole("option", { name: "S3 · " + storage.name, exact: true }).click();
+    await page.getByRole("option", { name: storage.name, exact: true }).click();
     const count = counts(page);
     if (loss === "put") await page.route("http://127.0.0.1:18093/**", async route => {
       if (route.request().method() !== "PUT") return route.continue();
@@ -80,9 +82,10 @@ for (const loss of ["put", "complete"]) test(`recovery S3 ${loss} response loss 
 test("recovery 04 uncertain item does not block another photo and continues with no PUT", async ({ page }) => {
   const stamp = prefix(), buffer = await image(); await open(page);
   let canVerify = false; const count = counts(page);
-  await page.route("**/api/uploads/*/local", async route => {
-    const current = (await (await page.request.get(route.request().url().replace(/\/local$/, ""))).json()).task;
-    if (current.path === stamp + "-待确认.jpg") return loseSavedPUT(route, buffer);
+  await page.route(galleryPUT, async route => {
+    if (route.request().method() !== "PUT") return route.continue();
+    const key = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    if (key === stamp + "-待确认.jpg") return loseSavedPUT(route, buffer);
     return route.continue();
   });
   await page.route("**/api/uploads/*/verify", route => canVerify ? route.continue() : route.abort("failed"));
@@ -100,7 +103,8 @@ test("recovery 04 uncertain item does not block another photo and continues with
 
 test("recovery 05 stopping four active transfers starts no fifth and still guards leaving", async ({ page }) => {
   const stamp = prefix(); await open(page); const count = counts(page), releases: (() => void)[] = [];
-  await page.route("**/api/uploads/*/local", async route => {
+  await page.route(galleryPUT, async route => {
+    if (route.request().method() !== "PUT") return route.continue();
     await new Promise<void>(resolve => releases.push(resolve));
     try { await route.abort("failed"); } catch { /* The user already cancelled it. */ }
   });
@@ -133,9 +137,9 @@ test("recovery 06 selected but unsent photos warn before navigating or logging o
 
 for (const saved of [false, true]) test(`recovery expired task preserves known saved=${saved} and never recreates itself`, async ({ page }) => {
   const name = prefix() + "-失效.jpg", buffer = await image(); await open(page); const count = counts(page);
-  await page.route("**/api/uploads/*/local", async route => {
-    if (!saved) return loseSavedPUT(route, buffer);
-    const reply = await route.fetch({ postData: buffer }); const data = await reply.json();
+  if (!saved) await page.route(galleryPUT, route => route.request().method() === "PUT" ? loseSavedPUT(route, buffer) : route.continue());
+  if (saved) await page.route("**/api/uploads/*/complete", async route => {
+    const reply = await route.fetch(); const data = await reply.json();
     expect(data.task.saved).toBe(true);
     // Preserve a saved receipt while simulating loss of the memory task.
     data.task.phase = "processing"; await route.fulfill({ status: 200, json: data });
@@ -145,7 +149,6 @@ for (const saved of [false, true]) test(`recovery expired task preserves known s
   await expect(page.locator("#upload-list li")).toHaveAttribute("data-phase", "expired");
   await expect(page.locator("#upload-list li")).toContainText(saved ? "原图已保存" : "原图保存结果仍待确认");
   expect(count.prepare).toBe(1); expect(count.put).toBe(1);
-  expect(await readFile(resolve(photos, name))).toEqual(buffer);
   await expect(page.locator("#upload-start")).toBeDisabled();
   await page.getByRole("button", { name: "移除 " + name, exact: true }).click();
   await expect(page.locator("#upload-target")).toBeEnabled();

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -57,6 +58,8 @@ type photoProcessor struct {
 	laterBytes int64
 	laterLimit int64
 	later      sync.WaitGroup
+	repairCtx  context.Context
+	repairs    map[int64]chan struct{}
 }
 
 type photoLock struct {
@@ -65,8 +68,10 @@ type photoLock struct {
 }
 
 func newPhotoProcessor(st *store, thumbs *thumbCache, sources *sourceSet, maxPixels int64) *photoProcessor {
+	thumbs.store = st
 	return &photoProcessor{store: st, thumbs: thumbs, sources: sources, maxPixels: maxPixels,
-		workers: thumbs.workers, keys: make(map[string]*photoLock), queued: make(map[queuedPhoto]int), laterLimit: laterBacklog}
+		workers: thumbs.workers, keys: make(map[string]*photoLock), queued: make(map[queuedPhoto]int), laterLimit: laterBacklog,
+		repairCtx: context.Background(), repairs: make(map[int64]chan struct{})}
 }
 
 func (p *photoProcessor) lock(ctx context.Context, key string) (func(), error) {
@@ -163,10 +168,15 @@ func (p *photoProcessor) validate(ctx context.Context, object sourceObject) erro
 	if err != nil {
 		return err
 	}
-	if current.Version != object.Version {
+	if !sameSourceVersion(object, current) {
 		return errSourceChanged
 	}
 	return ctx.Err()
+}
+
+func sameSourceVersion(want, current sourceObject) bool {
+	return want.Version == current.Version && (want.Size == 0 || current.Size == want.Size) &&
+		(want.VersionID == "" || current.VersionID == want.VersionID)
 }
 
 // process holds the photo lock. Thumbnail-only requests follow the same
@@ -181,13 +191,31 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 	if err != nil {
 		return fail(err)
 	}
-	same := ok && existing.SourceVersion == object.Version
+	same := ok && existing.SourceVersion == object.Version && existing.Size == object.Size && (object.VersionID == "" || existing.VersionID == "" || existing.VersionID == object.VersionID)
 	if same && existing.Broken && !retryInvalid {
 		result.Invalid = true
 		result.InvalidReason = existing.InvalidReason
 		return result
 	}
-	cached := same && existing.Width > 0 && existing.Height > 0 && p.thumbs.exists(existing)
+	cached := false
+	if same && photoVisible(existing) {
+		cached, err = p.thumbs.thumbReady(existing)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	if ok && !same && photoVisible(existing) {
+		// Confirm the change before hiding the old version; a stale listing is
+		// not enough. Keep the photo ID and permit generation while it updates.
+		if err := p.validate(ctx, object); err != nil {
+			return fail(err)
+		}
+		pending := existing
+		pending.Broken, pending.SourceVersion = true, ""
+		if _, err := p.store.upsert(pending); err != nil {
+			return fail(err)
+		}
+	}
 	if cached {
 		result.AlbumUsable = true
 		result.WallpapersReady, err = p.wallpapersReady(existing)
@@ -205,9 +233,14 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 	}
 	traceOf(ctx).waited(waiting)
 	defer p.thumbs.spool.Release(1)
-	if err := p.validate(ctx, object); err != nil {
+	observed, err := p.stat(ctx, object.Key)
+	if err != nil {
 		return fail(err)
 	}
+	if !sameSourceVersion(object, observed) {
+		return fail(errSourceChanged)
+	}
+	object.VersionID = observed.VersionID
 	f, err := p.thumbs.readVersion(ctx, object)
 	if err != nil {
 		return fail(err)
@@ -252,13 +285,16 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 		return fail(err)
 	}
 	target := photo{ID: existing.ID, SourceKey: object.Key, RelPath: object.RelPath,
-		Size: object.Size, MtimeUnix: object.Mtime.Unix(), SourceVersion: object.Version}
+		Size: object.Size, MtimeUnix: object.Mtime.Unix(), SourceVersion: object.Version,
+		MIME: imageMIME(format), VersionID: object.VersionID}
 	if processErr != nil {
 		var invalid *invalidImageError
 		if !errors.As(processErr, &invalid) {
 			return fail(processErr)
 		}
 		target.Broken = true
+		target.InvalidReason = "无法解码图片"
+		result.InvalidReason = target.InvalidReason
 		var pixelErr *imagePixelLimitError
 		if errors.As(processErr, &pixelErr) {
 			target.InvalidReason = pixelErr.message()
@@ -272,34 +308,24 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 		if err := p.store.deleteWallpapers(id); err != nil {
 			return fail(err)
 		}
-		p.thumbs.remove(id)
 		result.AlbumUsable, result.WallpapersReady = false, false
 		result.Invalid, result.Err = true, processErr
 		return result
 	}
 	target.Width, target.Height = d.w, d.h
 	if !cached {
-		if !ok {
-			pending := target
-			pending.Broken, pending.SourceVersion = true, ""
-			id, err := p.store.upsert(pending)
-			if err != nil {
-				return fail(err)
-			}
-			target.ID = id
-		}
-		if err := p.thumbs.save(target, d.thumb); err != nil {
-			return fail(err)
-		}
 		if err := p.validate(ctx, object); err != nil {
-			_ = os.Remove(p.thumbs.path(target))
 			return fail(err)
 		}
-		if _, err := p.store.upsert(target); err != nil {
+		err := p.thumbs.files.publish(d.thumb, d.tw, d.th, func(thumb derivative) error {
+			id, err := p.store.savePhoto(target, &thumb)
+			target.ID = id
+			return err
+		})
+		if err != nil {
 			return fail(err)
 		}
 		traceOf(ctx).inAlbum()
-		p.thumbs.removeOld(target, existing)
 	} else {
 		target = existing
 	}
@@ -328,6 +354,7 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 type photoThumbnail struct {
 	Photo       photo
 	Bytes       []byte
+	MIME        string
 	NotModified bool
 }
 
@@ -344,10 +371,16 @@ func (p *photoProcessor) Thumbnail(ctx context.Context, id int64, ifNoneMatch st
 		return photoThumbnail{}, os.ErrNotExist
 	}
 	if ifNoneMatch == thumbnailETag(current) {
-		return photoThumbnail{Photo: current, NotModified: true}, nil
+		ready, err := p.thumbs.thumbReady(current)
+		if err != nil {
+			return photoThumbnail{}, err
+		}
+		if ready {
+			return photoThumbnail{Photo: current, NotModified: true}, nil
+		}
 	}
-	if b, err := os.ReadFile(p.thumbs.path(current)); err == nil {
-		return photoThumbnail{Photo: current, Bytes: b}, nil
+	if thumb, err := p.readThumbnail(current); err == nil {
+		return thumb, nil
 	}
 	unlock, err := p.lock(ctx, current.sourceKey())
 	if err != nil {
@@ -362,8 +395,8 @@ func (p *photoProcessor) Thumbnail(ctx context.Context, id int64, ifNoneMatch st
 	if !ok || current.Broken {
 		return photoThumbnail{}, os.ErrNotExist
 	}
-	if b, err := os.ReadFile(p.thumbs.path(current)); err == nil {
-		return photoThumbnail{Photo: current, Bytes: b}, nil
+	if thumb, err := p.readThumbnail(current); err == nil {
+		return thumb, nil
 	}
 	result := p.sync(ctx, current.sourceKey(), noWallpapers)
 	if result.Err != nil {
@@ -379,8 +412,17 @@ func (p *photoProcessor) Thumbnail(ctx context.Context, id int64, ifNoneMatch st
 	if !ok || current.Broken {
 		return photoThumbnail{}, os.ErrNotExist
 	}
-	b, err := os.ReadFile(p.thumbs.path(current))
-	return photoThumbnail{Photo: current, Bytes: b}, err
+	return p.readThumbnail(current)
+}
+
+func (p *photoProcessor) readThumbnail(current photo) (photoThumbnail, error) {
+	f, mime, err := p.thumbs.open(current)
+	if err != nil {
+		return photoThumbnail{}, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	return photoThumbnail{Photo: current, Bytes: data, MIME: mime}, err
 }
 
 // RemoveIfUnchanged only removes the candidate's exact indexed version and
@@ -412,9 +454,5 @@ func (p *photoProcessor) RemoveIfUnchanged(ctx context.Context, expected photo) 
 }
 
 func (p *photoProcessor) remove(current photo) error {
-	if err := p.store.deleteByID(current.ID); err != nil {
-		return err
-	}
-	p.thumbs.remove(current.ID)
-	return nil
+	return p.store.deleteByID(current.ID)
 }

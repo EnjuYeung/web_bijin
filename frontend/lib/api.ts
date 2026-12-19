@@ -51,8 +51,14 @@ export interface StorageInput {
 export interface Storage extends Omit<StorageInput, "secretKey"> { hasSecret: boolean; photos: number; broken: number; status?: SourceStatus }
 export interface EventState { enabled: boolean; received: number; lastAt?: string; lastErr?: string }
 export interface WallpaperStats { photos: number; ready: number; landscape: number; portrait: number; square: number; bytes: number }
+// Totals since the server started. The browser reads originals straight from
+// the storage, so "original" and "share" count addresses handed out.
+export interface ServiceTotals {
+  since: string; responses: Partial<Record<"thumb" | "original" | "share" | "media" | "random" | "loginBackground", Record<string, number>>>;
+  signFailures: number; missing: number;
+}
 export interface Settings {
-  local: { hostDir: string; containerDir: string; photos: number; broken: number; status?: SourceStatus };
+  service: ServiceTotals;
   storages: Storage[]; scan: ScanState; scanEvery: number; events: EventState; wallpapers: WallpaperStats;
   recognizer: RecognizerView;
 }

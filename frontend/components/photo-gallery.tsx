@@ -8,6 +8,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, Di
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { GallerySkeleton } from "@/components/gallery-skeleton";
+import { PhotoThumbnail } from "@/components/photo-thumbnail";
 import { PhotoSharing } from "@/components/photo-sharing";
 import { BatchSharing } from "@/components/batch-sharing";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -228,10 +229,10 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
     {error && <Alert variant="destructive"><AlertTitle>照片暂时读不出来</AlertTitle><AlertDescription>{error}<Button variant="outline" onClick={loadMore}><RefreshCw data-icon="inline-start" aria-hidden="true" />重试</Button></AlertDescription></Alert>}
     {notice && <p className="note" role="status">{notice}</p>}
     {!loaded && !error && <GallerySkeleton />}
-    {loaded && !photos.length && <Empty><EmptyHeader><EmptyMedia variant="icon"><Images aria-hidden="true" /></EmptyMedia><EmptyTitle>{sharedOnly ? "还没有分享的照片" : "还没有照片"}</EmptyTitle><EmptyDescription>{sharedOnly ? "在大图中复制分享链接后，可在这里找到并停止分享。" : "添加本地或云端照片，扫描后就能在这里浏览。"}</EmptyDescription></EmptyHeader></Empty>}
+    {loaded && !photos.length && <Empty><EmptyHeader><EmptyMedia variant="icon"><Images aria-hidden="true" /></EmptyMedia><EmptyTitle>{sharedOnly ? "还没有分享的照片" : "还没有照片"}</EmptyTitle><EmptyDescription>{sharedOnly ? "在大图中复制分享链接后，可在这里找到并停止分享。" : "从对象存储添加照片，扫描后就能在这里浏览。"}</EmptyDescription></EmptyHeader></Empty>}
     <div id="grid" className="photo-grid" ref={grid} style={{ height: Math.max(0, masonry.height) }}>
       {visible.map(({ photo, x, y, w, h }) => <button key={photo.id} className="sheet" data-id={photo.id} type="button" aria-label={photo.title || photo.name} style={{ transform: `translate(${x}px,${y}px)`, width: w, height: h }} onClick={event => openPhoto(photo, event.currentTarget)}>
-        <img src={photo.thumb} width={photo.w} height={photo.h} alt="" decoding="async" />
+        <PhotoThumbnail key={photo.thumb} photo={photo} />
         <span className="sheet-meta"><strong>{photo.title || photo.name}</strong><span>{photoDate(photo)}</span><small>{photo.format} · {photo.w}×{photo.h} · {humanSize(photo.size)}</small></span>
       </button>)}
     </div>
@@ -251,7 +252,7 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
         if (Math.abs(delta) > 50) { touch.current.until = Date.now() + 400; step(delta > 0 ? -1 : 1); }
       }}>
         <Button variant="overlay" size="icon" className="photo-prev" id="lb-prev" disabled={selectedIndex === 0} aria-label="上一张" onClick={() => step(-1)}><ChevronLeft aria-hidden="true" /></Button>
-        <img id="lb-img" src={preview.src} alt={preview.title || preview.name} onClick={() => { if (Date.now() >= touch.current.until) closePhoto(); }} />
+        <OriginalPhoto key={preview.src} photo={preview} close={() => { if (Date.now() >= touch.current.until) closePhoto(); }} />
         <Button variant="overlay" size="icon" className="photo-next" id="lb-next" disabled={selectedIndex === photos.length - 1 && paging.current.done} aria-label="下一张" onClick={() => step(1)}><ChevronRight aria-hidden="true" /></Button>
         <p className="photo-caption">
           {selectedIndex >= 0 && <span>{selectedIndex + 1} / {total.current}</span>}
@@ -267,4 +268,21 @@ function Gallery({ album, sharedOnly, onCount, onTitle, onClosed }: {
       <Button variant="overlay" size="icon" id="lb-meta-toggle" className="photo-info-toggle" aria-label={infoOpen ? "收起信息" : "显示信息"} title={infoOpen ? "收起信息" : "显示信息"} aria-expanded={infoOpen} aria-controls="lb-meta" onClick={() => setInfoOpen(value => !value)}><Info aria-hidden="true" /></Button>
     </DialogContent>
   </Dialog>;
+}
+
+function OriginalPhoto({ photo, close }: { photo: Photo; close: () => void }) {
+  const [src, setSrc] = useState(photo.src);
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return <div className="photo-load-error" role="status">
+      <p>原图暂时无法加载。</p>
+      <Button variant="overlay" onClick={() => {
+        const next = new URL(photo.src, location.origin);
+        next.searchParams.set("retry", String(Date.now()));
+        setSrc(next.pathname + next.search);
+        setFailed(false);
+      }}><RefreshCw data-icon="inline-start" aria-hidden="true" />重试</Button>
+    </div>;
+  }
+  return <img id="lb-img" src={src} alt={photo.title || photo.name} referrerPolicy="no-referrer" onClick={close} onError={() => setFailed(true)} />;
 }

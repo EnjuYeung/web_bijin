@@ -8,9 +8,6 @@ import (
 	"image"
 	"image/color"
 	"io"
-	"net/http"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -121,18 +118,18 @@ func TestMalformedImageUploadIsRejected(t *testing.T) {
 				endian.order.PutUint16(data[2:], 42)
 				endian.order.PutUint32(data[4:], 32<<20)
 			}
-			a := newUploadTestApp(t, nil)
-			prepared := a.prepare(t, "local", "invalid.jpg", len(data))
-			response, body := a.request(t, http.MethodPut, prepared.URL, data)
-			if response.StatusCode != http.StatusBadRequest {
-				t.Fatalf("malformed upload status=%d body=%s", response.StatusCode, body)
+			a := newUploadTestApp(t, newFakeS3(t, "family"))
+			prepared := a.prepare(t, "s3-1", "invalid.jpg", len(data))
+			if putUpload(t, prepared.URL, prepared.Headers, data) != 200 {
+				t.Fatal("fixture rejected storage write")
 			}
-			code, state, task := verifyUploadTest(t, a, prepared.Task.ID)
-			if code != http.StatusOK || state != "rejected" || task.Saved || task.TransferRetryable {
-				t.Fatalf("malformed upload verification: %d %s %+v", code, state, task)
+			verifyUploadTest(t, a, prepared.Task.ID)
+			task := a.wait(t, prepared.Task.ID)
+			if task.Phase != "error" || !task.Saved || task.TransferRetryable || task.Retryable {
+				t.Fatalf("malformed image state: %+v", task)
 			}
-			if _, err := os.Stat(filepath.Join(a.cfg.PhotosDir, "invalid.jpg")); !os.IsNotExist(err) {
-				t.Fatalf("malformed original was published: %v", err)
+			if n, _ := a.store.countOK(); n != 0 {
+				t.Fatal("malformed original entered the gallery")
 			}
 		})
 	}

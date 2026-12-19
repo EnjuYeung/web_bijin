@@ -64,7 +64,7 @@ func (t *syncTrace) sent(r *http.Request) {
 		switch {
 		case r.Method == http.MethodHead:
 			t.heads++
-		case r.Method == http.MethodGet && (r.URL.RawQuery == "" || (r.URL.Query().Has("versionId") && len(r.URL.Query()) == 1)):
+		case isObjectGet(r):
 			t.gets++
 		default:
 			t.other++
@@ -90,10 +90,13 @@ func (t *syncTrace) attrs() []any {
 	return out
 }
 
-// countingTransport counts the S3 requests sent for a traced event.
+// countingTransport counts the S3 requests sent, in total and for a traced event.
 type countingTransport struct{ http.RoundTripper }
 
 func (c countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	traceOf(r.Context()).sent(r)
-	return c.RoundTripper.RoundTrip(r)
+	start := time.Now()
+	res, err := c.RoundTripper.RoundTrip(r)
+	service.stored(r, res, time.Since(start))
+	return res, err
 }

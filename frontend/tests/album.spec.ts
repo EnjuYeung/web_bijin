@@ -67,7 +67,7 @@ test("01 login errors, safe return URL and access gate", async ({ page }) => {
   await page.getByRole("button", { name: "进入相册" }).click();
   await expect(page.locator("#page-title")).toHaveText("设置");
   await expect(page).toHaveTitle("设置 · Juen's");
-  await expect(page.locator("#local-count")).toContainText("58 张照片");
+  await expect(page.locator(".storage-row").filter({ hasText: "测试图库" })).toContainText("58 张照片");
   await page.context().clearCookies();
   for (const path of ["/api/photos", "/api/albums", "/api/settings", "/thumb/1", "/original/1"]) {
     expect((await page.request.get(path)).status()).toBe(401);
@@ -131,8 +131,8 @@ test("02 photos, virtual scrolling, lightbox and folder albums", async ({ page }
 test("03 settings form validation, test, save, edit and delete", async ({ page }) => {
   await page.goto("/?view=settings&tab=storage");
   await expect(page.locator("#events-note")).toContainText("自动扫描");
-  await expect(page.locator("#local-count")).toContainText("58 张照片");
-  await expect(page.locator("#local-count")).toContainText("1 个文件无法显示");
+  await expect(page.locator(".storage-row").filter({ hasText: "测试图库" })).toContainText("58 张照片");
+  await expect(page.locator(".storage-row").filter({ hasText: "测试图库" })).toContainText("1 个文件无法显示");
   await page.locator("#s3-add").click();
   await page.locator("#s3-save").click();
   await expect(page.locator("#s3-endpoint")).toBeFocused();
@@ -153,10 +153,10 @@ test("03 settings form validation, test, save, edit and delete", async ({ page }
   await page.getByRole("option", { name: "路径：endpoint/bucket", exact: true }).click();
   await page.locator("#s3-save").click();
   await expect(page.locator("#s3-form")).toHaveCount(0);
-  await expect(page.locator(".storage-row")).toContainText("云端家庭照片");
-  await expect(page.locator(".storage-count")).toContainText("2 张照片");
+  await expect(page.locator(".storage-row").filter({ hasText: "云端家庭照片" })).toBeVisible();
+  await expect(page.locator(".storage-row").filter({ hasText: "云端家庭照片" }).locator(".storage-count")).toContainText("2 张照片");
   await page.reload();
-  await expect(page.locator(".storage-count")).toContainText("2 张照片");
+  await expect(page.locator(".storage-row").filter({ hasText: "云端家庭照片" }).locator(".storage-count")).toContainText("2 张照片");
   const settings = await (await page.request.get("/api/settings")).json();
   expect(settings.storages[0].secretKey).toBeUndefined();
   await page.getByRole("button", { name: "编辑 云端家庭照片" }).click();
@@ -164,17 +164,15 @@ test("03 settings form validation, test, save, edit and delete", async ({ page }
   await expect(page.locator("#s3-addressing")).toBeVisible();
   await expect(page.locator("#s3-addressing")).toHaveText("路径：endpoint/bucket");
   await page.locator("#s3-name").fill("家庭照片备份");
-  await expect(page.locator("#s3-publicEndpoint")).toHaveCount(0);
-  await page.getByRole("checkbox", { name: "大图由浏览器直接从存储读取" }).click();
   await page.locator("#s3-publicEndpoint").fill("http://127.0.0.1:18093");
   await page.locator("#s3-test").click();
   await expect(page.locator("#s3-msg")).toContainText("找到 2 张图片");
   await page.locator("#s3-save").click();
-  await expect(page.locator(".storage-row")).toContainText("家庭照片备份");
-  await expect(page.locator(".storage-location")).toContainText("大图直连 127.0.0.1:18093");
+  await expect(page.locator(".storage-row").filter({ hasText: "家庭照片备份" })).toBeVisible();
+  await expect(page.locator(".storage-row").filter({ hasText: "家庭照片备份" }).locator(".storage-location")).toContainText("大图直连 127.0.0.1:18093");
   const saved = await (await page.request.get("/api/settings")).json();
-  expect(saved.storages[0].directOriginal).toBe(true);
-  expect(saved.storages[0].publicEndpoint).toBe("http://127.0.0.1:18093");
+  expect(saved.storages.find((storage: { name: string }) => storage.name === "家庭照片备份").directOriginal).toBe(true);
+  expect(saved.storages.find((storage: { name: string }) => storage.name === "家庭照片备份").publicEndpoint).toBe("http://127.0.0.1:18093");
   await waitForScan(page);
   await page.locator("#nav-albums").click();
   await expect(page.getByRole("link", { name: "子目录，2 张照片" })).toBeVisible();
@@ -196,12 +194,12 @@ test("03 settings form validation, test, save, edit and delete", async ({ page }
   await page.getByRole("tab", { name: "对象存储", exact: true }).click();
   page.once("dialog", dialog => dialog.dismiss());
   await page.getByRole("button", { name: "删除 家庭照片备份" }).click();
-  await expect(page.locator(".storage-row")).toHaveCount(1);
+  await expect(page.locator(".storage-row")).toHaveCount(2);
   await setMode(page, "night");
   await page.screenshot({ path: screenshots + "/after-settings-desktop.png" });
   page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name: "删除 家庭照片备份" }).click();
-  await expect(page.locator(".storage-row")).toHaveCount(0);
+  await expect(page.locator(".storage-row")).toHaveCount(1);
   await waitForScan(page);
   await page.locator("#nav-photos").click();
   await expect(page.locator("#count")).toHaveText("58");
@@ -393,6 +391,6 @@ test("08 an unreadable success answer shows a retry instead of breaking the page
   await expect(page.getByText("响应不完整，请重试")).toBeVisible();
   cut = false;
   await page.getByRole("button", { name: "重试", exact: true }).click();
-  await expect(page.locator("#local-count")).toContainText("58 张照片");
+  await expect(page.locator(".storage-row").filter({ hasText: "测试图库" })).toContainText("58 张照片");
 });
 

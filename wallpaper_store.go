@@ -1,9 +1,5 @@
 package main
 
-import (
-	"database/sql"
-)
-
 func (s *store) migrateWallpapers() error {
 	_, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS wallpapers (
@@ -25,21 +21,27 @@ CREATE INDEX IF NOT EXISTS wallpapers_sha256 ON wallpapers(sha256);
 }
 
 // wallCurrent keeps wallpapers of removed, broken or changed photos out.
-const wallCurrent = ` FROM wallpapers w JOIN photos p ON p.id = w.photo_id
+const wallRows = `(
+ SELECT v.photo_id,v.profile,v.source_version,v.orientation,o.width,o.height,o.bytes,v.sha256,v.color,'' AS file
+ FROM variants v JOIN objects o USING (sha256) WHERE v.profile IN ('desktop-3840','mobile-1440')
+ UNION ALL
+ SELECT l.photo_id,l.profile,l.source_version,l.orientation,l.width,l.height,l.bytes,l.sha256,l.color,l.file
+ FROM wallpapers l WHERE NOT EXISTS (SELECT 1 FROM variants v WHERE v.photo_id=l.photo_id AND v.profile=l.profile)
+)`
+
+const wallCurrent = ` FROM ` + wallRows + ` w JOIN photos p ON p.id = w.photo_id
  WHERE p.broken = 0 AND p.width > 0 AND p.height > 0 AND w.source_version = p.source_version`
 
-func (s *store) wallpaperFile(sha string) (string, bool, error) {
-	var file string
-	err := s.db.QueryRow(`SELECT w.file`+wallCurrent+` AND w.sha256 = ? LIMIT 1`, sha).Scan(&file)
-	if err == sql.ErrNoRows {
-		return "", false, nil
-	}
-	return file, err == nil, err
+func (s *store) wallpaperByHash(sha string) (v wallpaper, err error) {
+	err = s.db.QueryRow(`SELECT w.photo_id,w.profile,w.source_version,w.sha256,w.file,w.bytes,w.width,w.height`+
+		wallCurrent+` AND w.sha256=? ORDER BY w.file LIMIT 1`, sha).
+		Scan(&v.PhotoID, &v.Profile, &v.SourceVersion, &v.SHA256, &v.File, &v.Bytes, &v.Width, &v.Height)
+	return v, err
 }
 
 func (s *store) wallpapersOf(photoID int64) ([]wallpaper, error) {
 	rows, err := s.db.Query(`SELECT photo_id, profile, source_version, orientation, width, height, bytes, sha256, color, file
-	  FROM wallpapers WHERE photo_id = ?`, photoID)
+	  FROM `+wallRows+` WHERE photo_id = ?`, photoID)
 	if err != nil {
 		return nil, err
 	}

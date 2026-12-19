@@ -97,31 +97,37 @@ func TestPresignedURLReachesTheObject(t *testing.T) {
 	}
 }
 
-func TestOriginalStreamsWhenDirectIsOff(t *testing.T) {
+func TestOriginalSignsForLegacyStorageWithoutDirectFlag(t *testing.T) {
 	f, st, _, srv, cookie := originalHarness(t, nil)
 	p, _, _ := st.getBySourceKey(storageKeyPrefix(1) + "旅行/a b.jpg")
+	calls := len(f.log())
 	res, body := getOriginal(t, srv, cookie, p.ID)
-	f.mu.Lock()
-	want := f.objects["旅行/a b.jpg"]
-	f.mu.Unlock()
-	if res.StatusCode != 200 || res.Header.Get("Location") != "" || res.Header.Get("Cache-Control") != "private, no-cache" || !bytes.Equal(body, want) {
-		t.Fatalf("status %d Cache-Control %q", res.StatusCode, res.Header.Get("Cache-Control"))
+	if res.StatusCode != 302 || len(body) != 0 || len(f.log()) != calls {
+		t.Fatalf("private original performed network I/O: status %d, bytes %d", res.StatusCode, len(body))
 	}
 }
 
-// A storage that is down is not a missing photo: the browser gets 502 and the
-// log says why, while a photo whose object is gone is 404.
-func TestOriginalTellsMissingFromUnavailable(t *testing.T) {
-	f, st, _, srv, cookie := originalHarness(t, nil)
+func TestOriginalUnavailableAtStorageThenDeletionReconciles(t *testing.T) {
+	f, st, sc, srv, cookie := originalHarness(t, nil)
 	p, _, _ := st.getBySourceKey(storageKeyPrefix(1) + "旅行/a b.jpg")
 	f.setDown(true)
-	if res, _ := getOriginal(t, srv, cookie, p.ID); res.StatusCode != http.StatusBadGateway {
-		t.Fatalf("storage down = %d", res.StatusCode)
+	res, _ := getOriginal(t, srv, cookie, p.ID)
+	if res.StatusCode != 302 {
+		t.Fatal(res.StatusCode)
+	}
+	failed, err := http.Get(res.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed.Body.Close()
+	if failed.StatusCode != 503 {
+		t.Fatal(failed.StatusCode)
 	}
 	f.setDown(false)
 	f.del("旅行/a b.jpg")
-	if res, _ := getOriginal(t, srv, cookie, p.ID); res.StatusCode != http.StatusNotFound {
-		t.Fatalf("object gone = %d", res.StatusCode)
+	sc.run(context.Background())
+	if res, _ := getOriginal(t, srv, cookie, p.ID); res.StatusCode != 404 {
+		t.Fatalf("object gone after reconciliation = %d", res.StatusCode)
 	}
 }
 
@@ -171,7 +177,7 @@ func TestSettingsAPIDirectOriginalAndEvents(t *testing.T) {
 	h := newSettingsHarness(t)
 	f := newFakeS3(t, "photos")
 	in := map[string]any{"name": "云端", "endpoint": f.srv.URL, "bucket": "photos", "accessKey": "test-ak", "secretKey": "test-sk",
-		"addressing": "path", "directOriginal": true, "publicEndpoint": "https://s3.example.com"}
+		"addressing": "path", "directOriginal": true, "publicEndpoint": f.srv.URL}
 	if code, _, raw := h.json(t, http.MethodPost, "/api/storages", in); code != http.StatusCreated {
 		t.Fatalf("create %d %s", code, raw)
 	}
@@ -182,7 +188,7 @@ func TestSettingsAPIDirectOriginalAndEvents(t *testing.T) {
 	}
 	s := storages[0].(map[string]any)
 	events, _ := out["events"].(map[string]any)
-	if s["directOriginal"] != true || s["publicEndpoint"] != "https://s3.example.com" || events == nil || events["enabled"] != false {
+	if s["directOriginal"] != true || s["publicEndpoint"] != f.srv.URL || events == nil || events["enabled"] != false {
 		t.Fatalf("settings %s", raw)
 	}
 	if strings.Contains(raw, "test-sk") {
@@ -193,13 +199,12 @@ func TestSettingsAPIDirectOriginalAndEvents(t *testing.T) {
 func TestLoadConfigWorkersAndEvents(t *testing.T) {
 	t.Setenv("AUTH_USER", "juen")
 	t.Setenv("AUTH_PASS", "secret")
-	t.Setenv("PHOTOS_DIR", t.TempDir())
 	t.Setenv("DATA_DIR", t.TempDir())
 	for _, k := range []string{"THUMB_WORKERS", "EVENTS_LISTEN", "EVENTS_TOKEN", "SCAN_EVERY"} {
 		t.Setenv(k, "")
 	}
 	cfg, err := loadConfig()
-	if err != nil || cfg.ThumbWorkers < 1 || cfg.EventsListen != "" || cfg.ScanEvery != 2*time.Minute {
+	if err != nil || cfg.ThumbWorkers < 1 || cfg.EventsListen != "" || cfg.ScanEvery != 30*time.Minute {
 		t.Fatalf("defaults %+v %v", cfg, err)
 	}
 	t.Setenv("THUMB_WORKERS", "6")

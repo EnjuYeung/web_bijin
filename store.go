@@ -2,9 +2,11 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -20,6 +22,11 @@ type photo struct {
 	Broken        bool
 	InvalidReason string
 	SourceVersion string
+	MIME          string
+	VersionID     string
+	StorageID     int64
+	ObjectKey     string
+	ThumbSHA      string
 }
 
 func (p photo) sourceKey() string {
@@ -128,6 +135,23 @@ DROP INDEX IF EXISTS photos_mtime;
 	if err := s.migrateWallpapers(); err != nil {
 		return err
 	}
+	for _, column := range []struct{ name, typ string }{{"mime", "TEXT NOT NULL DEFAULT ''"}, {"version_id", "TEXT NOT NULL DEFAULT ''"}, {"storage_id", "INTEGER NOT NULL DEFAULT 0"}, {"object_key", "TEXT NOT NULL DEFAULT ''"}} {
+		has, err := s.hasColumn("photos", column.name)
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := s.db.Exec("ALTER TABLE photos ADD COLUMN " + column.name + " " + column.typ); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS photos_storage_key ON photos(storage_id,object_key) WHERE storage_id>0 AND object_key<>''"); err != nil {
+		return err
+	}
+	if err := s.migrateDerivatives(); err != nil {
+		return err
+	}
 	if err := s.migrateShares(); err != nil {
 		return err
 	}
@@ -158,9 +182,9 @@ func (s *store) getByID(id int64) (photo, bool, error) {
 	var p photo
 	var broken int
 	err := s.db.QueryRow(
-		`SELECT id, rel_path, display_path, size, mtime_unix, width, height, broken, source_version, invalid_reason FROM photos WHERE id = ?`,
+		`SELECT id, rel_path, display_path, size, mtime_unix, width, height, broken, source_version, invalid_reason, mime, version_id, storage_id, object_key FROM photos WHERE id = ?`,
 		id,
-	).Scan(&p.ID, &p.SourceKey, &p.RelPath, &p.Size, &p.MtimeUnix, &p.Width, &p.Height, &broken, &p.SourceVersion, &p.InvalidReason)
+	).Scan(&p.ID, &p.SourceKey, &p.RelPath, &p.Size, &p.MtimeUnix, &p.Width, &p.Height, &broken, &p.SourceVersion, &p.InvalidReason, &p.MIME, &p.VersionID, &p.StorageID, &p.ObjectKey)
 	if err == sql.ErrNoRows {
 		return photo{}, false, nil
 	}
@@ -175,9 +199,9 @@ func (s *store) getBySourceKey(rel string) (photo, bool, error) {
 	var p photo
 	var broken int
 	err := s.db.QueryRow(
-		`SELECT id, rel_path, display_path, size, mtime_unix, width, height, broken, source_version, invalid_reason FROM photos WHERE rel_path = ?`,
+		`SELECT id, rel_path, display_path, size, mtime_unix, width, height, broken, source_version, invalid_reason, mime, version_id, storage_id, object_key FROM photos WHERE rel_path = ?`,
 		rel,
-	).Scan(&p.ID, &p.SourceKey, &p.RelPath, &p.Size, &p.MtimeUnix, &p.Width, &p.Height, &broken, &p.SourceVersion, &p.InvalidReason)
+	).Scan(&p.ID, &p.SourceKey, &p.RelPath, &p.Size, &p.MtimeUnix, &p.Width, &p.Height, &broken, &p.SourceVersion, &p.InvalidReason, &p.MIME, &p.VersionID, &p.StorageID, &p.ObjectKey)
 	if err == sql.ErrNoRows {
 		return photo{}, false, nil
 	}
@@ -189,37 +213,64 @@ func (s *store) getBySourceKey(rel string) (photo, bool, error) {
 }
 
 func (s *store) upsert(p photo) (int64, error) {
-	key := p.SourceKey
-	if key == "" {
-		key = p.RelPath
-	}
-	existing, ok, err := s.getBySourceKey(key)
+	return s.savePhoto(p, nil)
+}
+
+func (s *store) savePhoto(p photo, thumb *derivative) (int64, error) {
+	key := p.sourceKey()
+	existing, _, err := s.getBySourceKey(key)
 	if err != nil {
 		return 0, err
 	}
-	broken := 0
-	if p.Broken {
-		broken = 1
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
 	}
-	if ok {
-		_, err = s.db.Exec(
-			`UPDATE photos SET display_path=?, size=?, mtime_unix=?, width=?, height=?, broken=?, source_version=?, album_path=?, invalid_reason=? WHERE id=?`,
-			p.RelPath, p.Size, p.MtimeUnix, p.Width, p.Height, broken, p.SourceVersion, photoAlbumID(p.RelPath), p.InvalidReason, existing.ID,
-		)
-		if err == nil {
-			s.photoChanged(existing, p)
+	defer tx.Rollback()
+	if c, e := storageOfPhoto(tx, key); e == nil {
+		p.StorageID = c.ID
+		source, e := newS3PhotoSource(c)
+		if e != nil {
+			return 0, e
 		}
-		return existing.ID, err
+		p.ObjectKey, e = source.objectKey(strings.TrimPrefix(key, storageKeyPrefix(c.ID)))
+		if e != nil {
+			return 0, e
+		}
+	} else if !errors.Is(e, errSourceNotConfigured) {
+		return 0, e
 	}
-	res, err := s.db.Exec(
-		`INSERT INTO photos (rel_path, display_path, size, mtime_unix, width, height, broken, source_version, album_path, invalid_reason) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		key, p.RelPath, p.Size, p.MtimeUnix, p.Width, p.Height, broken, p.SourceVersion, photoAlbumID(p.RelPath), p.InvalidReason,
-	)
+	var id int64
+	err = tx.QueryRow(`
+INSERT INTO photos (id, rel_path, display_path, size, mtime_unix, width, height, broken, source_version, album_path, invalid_reason, mime, version_id, storage_id, object_key)
+VALUES ((SELECT MAX(COALESCE((SELECT MAX(id) FROM photos),0),COALESCE((SELECT MAX(photo_id) FROM photo_shares),0))+1),
+        ?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(rel_path) DO UPDATE SET
+ display_path=excluded.display_path, size=excluded.size, mtime_unix=excluded.mtime_unix,
+ width=excluded.width, height=excluded.height, broken=excluded.broken,
+ source_version=excluded.source_version, album_path=excluded.album_path, invalid_reason=excluded.invalid_reason,
+ mime=excluded.mime, version_id=excluded.version_id, storage_id=excluded.storage_id, object_key=excluded.object_key
+RETURNING id`,
+		key, p.RelPath, p.Size, p.MtimeUnix, p.Width, p.Height, p.Broken, p.SourceVersion, photoAlbumID(p.RelPath),
+		p.InvalidReason, p.MIME, p.VersionID, p.StorageID, p.ObjectKey).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
-	s.photoChanged(photo{}, p)
-	return res.LastInsertId()
+	if thumb != nil {
+		if err := bindDerivative(tx, id, p.SourceVersion, thumbProfile, "", "", *thumb); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	p.ID = id
+	s.photoChanged(existing, p)
+	if thumb != nil && existing.SourceVersion == p.SourceVersion {
+		// The photo's ordering is unchanged, but album covers embed the URL.
+		s.cache.albumRevision.Add(1)
+	}
+	return id, nil
 }
 
 func (s *store) maxID() (int64, error) {
@@ -233,11 +284,22 @@ func (s *store) deleteByID(id int64) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`DELETE FROM photos WHERE id=?`, id); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM wallpapers WHERE photo_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM photos WHERE id=?", id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.photoChanged(before, photo{})
-	return s.deleteWallpapers(id)
+	return nil
 }
 
 // missingPhotos selects rows up to id `upTo` that were not seen in this scan,

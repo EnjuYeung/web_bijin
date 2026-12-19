@@ -33,6 +33,13 @@ func s3Harness(t *testing.T, workers int, edit func(*s3Config)) (*fakeS3, *store
 	if edit != nil {
 		edit(&cfg)
 	}
+	wantedID := cfg.ID
+	cfg.ID = 0
+	id, err := st.saveStorage(cfg)
+	if err != nil || id != wantedID {
+		t.Fatalf("fixture storage: %d %v", id, err)
+	}
+	cfg.ID = id
 	set := newSourceSet(newMemSource(map[string][]byte{}))
 	set.useStorages([]s3Config{cfg})
 	th := newThumbCache(filepath.Join(t.TempDir(), "thumbs"), filepath.Join(t.TempDir(), "wallpapers"), set, workers)
@@ -212,7 +219,7 @@ func TestScanEventAndThumbRequestReadOnce(t *testing.T) {
 	f.put("a.jpg", fixtureJPEG(color.RGBA{1, 2, 3, 255}))
 	sc.run(context.Background())
 	p, ok, _ := st.getBySourceKey(storageKeyPrefix(1) + "a.jpg")
-	if !ok || os.Remove(th.path(p)) != nil {
+	if !ok || removeTestThumb(th, p) != nil {
 		t.Fatal("setup")
 	}
 	before := objectGets(f, "a.jpg")

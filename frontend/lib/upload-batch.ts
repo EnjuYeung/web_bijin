@@ -199,7 +199,7 @@ export function createUploadBatch({ adapter, limits, initialTarget, newID = () =
         return;
       }
       if (row.task && !row.absent) { await recover(); return; }
-      if (!row.plan || (row.task?.target !== "local" && adapter.now() - row.preparedAt >= 14 * 60_000)) {
+      if (!row.plan || adapter.now() - row.preparedAt >= 14 * 60_000) {
         row.phase = "uploading"; row.percent = 0; row.message = "正在准备上传"; locked = true; emit(row);
         const plan = await request(() => adapter.prepare({ target, path: row.path, size: row.file.size }, signal));
         if (!valid()) return;

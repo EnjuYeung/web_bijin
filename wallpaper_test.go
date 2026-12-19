@@ -200,7 +200,7 @@ func TestWallpaperLifecycle(t *testing.T) {
 		var got []string
 		for _, w := range h.walls(t, rel) {
 			got = append(got, fmt.Sprintf("%s %dx%d %s", w.Profile, w.Width, w.Height, w.Orientation))
-			raw, err := os.ReadFile(filepath.Join(h.th.wallDir, w.File))
+			raw, err := os.ReadFile(h.th.files.path(w.SHA256))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -348,8 +348,8 @@ func TestWallpaperLifecycle(t *testing.T) {
 	if res, body := h.get(t, http.MethodGet, renewed[0].mediaPath(), nil); res.StatusCode != http.StatusOK || int64(len(body)) != renewed[0].Bytes {
 		t.Fatalf("new media answered %d", res.StatusCode)
 	}
-	if _, err := os.Stat(filepath.Join(h.th.wallDir, wide.File)); !os.IsNotExist(err) {
-		t.Fatalf("old wallpaper file kept: %v", err)
+	if _, err := os.Stat(h.th.files.path(wide.SHA256)); err != nil {
+		t.Fatalf("unreferenced wallpaper should remain in the retention window: %v", err)
 	}
 
 	// 4. A deleted photo leaves the API and the disk.
@@ -361,8 +361,8 @@ func TestWallpaperLifecycle(t *testing.T) {
 	if res, _ := h.get(t, http.MethodGet, renewed[0].mediaPath(), nil); res.StatusCode != http.StatusNotFound {
 		t.Fatalf("deleted media answered %d", res.StatusCode)
 	}
-	if left, _ := filepath.Glob(filepath.Join(h.th.wallDir, fmt.Sprintf("%d-*", id))); len(left) != 0 {
-		t.Fatalf("files left %v", left)
+	if _, err := os.Stat(h.th.files.path(renewed[0].SHA256)); err != nil {
+		t.Fatalf("deleted wallpaper should remain in retention: %v", err)
 	}
 	if rows, err := h.st.wallpapersOf(id); err != nil || len(rows) != 0 {
 		t.Fatalf("rows left %v %v", rows, err)
@@ -376,7 +376,7 @@ func TestWallpaperBackfillForIndexedPhotos(t *testing.T) {
 		"dot.gif": tinyGIF(),
 	})
 	// Forget the wallpapers, as for photos indexed before they existed.
-	if _, err := h.st.db.Exec(`DELETE FROM wallpapers`); err != nil {
+	if _, err := h.st.db.Exec(`DELETE FROM variants WHERE profile!='thumb-720'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(h.th.wallDir); err != nil {
@@ -385,7 +385,7 @@ func TestWallpaperBackfillForIndexedPhotos(t *testing.T) {
 	before, _ := h.st.listOK()
 	thumbs := map[string]os.FileInfo{}
 	for _, p := range before {
-		info, err := os.Stat(h.th.path(p))
+		info, err := os.Stat(testThumbPath(h.th, p))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -404,7 +404,7 @@ func TestWallpaperBackfillForIndexedPhotos(t *testing.T) {
 		t.Fatalf("photos changed: %+v -> %+v", before, after)
 	}
 	for _, p := range after {
-		info, err := os.Stat(h.th.path(p))
+		info, err := os.Stat(testThumbPath(h.th, p))
 		if err != nil || !info.ModTime().Equal(thumbs[p.RelPath].ModTime()) || info.Size() != thumbs[p.RelPath].Size() {
 			t.Fatalf("thumbnail of %s rewritten", p.RelPath)
 		}
@@ -423,8 +423,8 @@ func TestWallpaperBackfillForIndexedPhotos(t *testing.T) {
 
 func TestWallpaperFailureKeepsPhotoAndRetries(t *testing.T) {
 	h := newWallHarness(t, map[string][]byte{})
-	// A file where the wallpaper directory belongs makes every save fail.
-	if err := os.WriteFile(h.th.wallDir, []byte("x"), 0o644); err != nil {
+	// Reject the wallpaper transaction after the thumbnail committed.
+	if _, err := h.st.db.Exec("CREATE TRIGGER fixture_wall_failure BEFORE INSERT ON variants WHEN NEW.profile!='thumb-720' BEGIN SELECT RAISE(ABORT,'fixture wallpaper failure'); END"); err != nil {
 		t.Fatal(err)
 	}
 	h.src.set("a.jpg", gradientJPEG(300, 200, color.RGBA{90, 20, 20, 255}))
@@ -439,7 +439,7 @@ func TestWallpaperFailureKeepsPhotoAndRetries(t *testing.T) {
 	if s := h.sc.snapshot(); s.Failed != 1 || s.LastErr == "" {
 		t.Fatalf("failure not reported: %+v", s)
 	}
-	if err := os.Remove(h.th.wallDir); err != nil {
+	if _, err := h.st.db.Exec("DROP TRIGGER fixture_wall_failure"); err != nil {
 		t.Fatal(err)
 	}
 	h.sc.run(context.Background())

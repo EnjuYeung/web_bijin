@@ -13,7 +13,6 @@ services:
       - "127.0.0.1:${HOST_PORT:-5001}:5001"
       - "127.0.0.1:5002:5002"
     volumes:
-      - "${PHOTOS_DIR:-./photos}:/photos:rw"
       - "${DATA_DIR:-./data}:/data"
     environment:
       TZ: ${TZ:-Asia/Shanghai}
@@ -22,10 +21,9 @@ services:
       AUTH_PASS: ${AUTH_PASS:?请在 .env 填写 AUTH_PASS}
       # 登录两步验证密钥，由 scripts/two-step.sh 写入 .env；留空只用密码
       AUTH_TWO_STEP_SECRET: ${AUTH_TWO_STEP_SECRET:-}
-      # 只用于在设置页显示宿主机照片目录
-      PHOTOS_HOST_DIR: ${PHOTOS_DIR:-./photos}
       THUMB_WORKERS: ${THUMB_WORKERS:-}
-      SCAN_EVERY: ${SCAN_EVERY:-}
+      SCAN_EVERY: ${SCAN_EVERY:-30m}
+      BIJIN_GC: ${BIJIN_GC:-dry-run}
       EVENTS_LISTEN: ${EVENTS_LISTEN:-}
       EVENTS_TOKEN: ${EVENTS_TOKEN:-}
       GOMEMLIMIT: ${GOMEMLIMIT:-3GiB}

@@ -2,7 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 
 const screenshots = "../output";
 const tab = (page: Page, name: string) => page.getByRole("tab", { name, exact: true });
-const panels = ["local", "storage", "recognizer", "wallpaper"];
+const panels = ["storage", "recognizer", "wallpaper"];
 async function shown(page: Page, id: string) {
   for (const other of panels) await (other === id ? expect(page.locator("#settings-panel-" + other)).toBeVisible() : expect(page.locator("#settings-panel-" + other)).toBeHidden());
 }
@@ -25,7 +25,7 @@ test.beforeEach(async ({ page }) => {
   }, { timeout: 60_000 }).toBe(true);
 });
 
-test("settings 01 opens on 本地图库; switching shows one card, keeps the address and adds no history", async ({ page }) => {
+test("settings 01 opens on 对象存储; switching shows one card, keeps the address and adds no history", async ({ page }) => {
   const errors: string[] = []; page.on("pageerror", e => errors.push(e.message));
   await page.goto("/");
   await expect(page.locator(".sheet").first()).toBeVisible();
@@ -33,12 +33,12 @@ test("settings 01 opens on 本地图库; switching shows one card, keeps the add
   await page.locator("#nav-settings").click();
   await expect(page.locator("#page-title")).toHaveText("设置");
   await expect(page).toHaveTitle("设置 · Juen's");
-  await expect(page.getByRole("tab")).toHaveText(["本地图库", "对象存储", "识别服务", "随机壁纸"]);
-  await expect(tab(page, "本地图库")).toHaveAttribute("aria-selected", "true");
-  await shown(page, "local");
-  await expect(page.locator("#local-count")).toBeVisible();
+  await expect(page.getByRole("tab")).toHaveText(["对象存储", "识别服务", "随机壁纸"]);
+  await expect(tab(page, "对象存储")).toHaveAttribute("aria-selected", "true");
+  await shown(page, "storage");
+  await expect(page.locator("#s3-add")).toBeVisible();
   const before = await page.evaluate(() => history.length);
-  for (const [name, id, visible] of [["对象存储", "storage", "#s3-add"], ["识别服务", "recognizer", "#recognizer-card"], ["随机壁纸", "wallpaper", "#wall-card"], ["本地图库", "local", "#local-count"]]) {
+  for (const [name, id, visible] of [["识别服务", "recognizer", "#recognizer-card"], ["随机壁纸", "wallpaper", "#wall-card"], ["对象存储", "storage", "#s3-add"]]) {
     await tab(page, name).click();
     await expect(tab(page, name)).toHaveAttribute("aria-selected", "true");
     await shown(page, id);
@@ -57,7 +57,7 @@ test("settings 01 opens on 本地图库; switching shows one card, keeps the add
   expect(errors).toEqual([]);
 });
 
-test("settings 02 the address opens a sub-page, survives a reload and falls back to 本地图库", async ({ page }) => {
+test("settings 02 the address opens a sub-page, survives a reload and falls back to 对象存储", async ({ page }) => {
   await page.goto("/?view=settings&tab=wallpaper");
   await expect(tab(page, "随机壁纸")).toHaveAttribute("aria-selected", "true");
   await shown(page, "wallpaper");
@@ -65,34 +65,32 @@ test("settings 02 the address opens a sub-page, survives a reload and falls back
   await expect(tab(page, "随机壁纸")).toHaveAttribute("aria-selected", "true");
   await shown(page, "wallpaper");
   await page.goto("/?view=settings&tab=abc");
-  await expect(tab(page, "本地图库")).toHaveAttribute("aria-selected", "true");
-  await shown(page, "local");
+  await expect(tab(page, "对象存储")).toHaveAttribute("aria-selected", "true");
+  await shown(page, "storage");
 });
 
 test("settings 03 keyboard and screen readers use the standard tab pattern", async ({ page }) => {
   await page.goto("/?view=settings");
   await expect(page.getByRole("tablist", { name: "设置分类" })).toBeVisible();
-  await expect(tab(page, "本地图库")).toHaveAttribute("aria-controls", "settings-panel-local");
-  await expect(page.getByRole("tabpanel", { name: "本地图库" })).toBeVisible();
-  await expect(page.getByRole("tab", { selected: false })).toHaveCount(3);
-  await tab(page, "本地图库").focus();
-  await page.keyboard.press("ArrowDown");
-  await expect(tab(page, "对象存储")).toBeFocused(); await expect(tab(page, "对象存储")).toHaveAttribute("aria-selected", "true"); await shown(page, "storage");
+  await expect(tab(page, "对象存储")).toHaveAttribute("aria-controls", "settings-panel-storage");
+  await expect(page.getByRole("tabpanel", { name: "对象存储" })).toBeVisible();
+  await expect(page.getByRole("tab", { selected: false })).toHaveCount(2);
+  await tab(page, "对象存储").focus();
   await page.keyboard.press("ArrowRight");
   await expect(tab(page, "识别服务")).toBeFocused(); await shown(page, "recognizer");
   await page.keyboard.press("End");
   await expect(tab(page, "随机壁纸")).toBeFocused(); await shown(page, "wallpaper");
   await page.keyboard.press("ArrowDown");
-  await expect(tab(page, "本地图库")).toBeFocused(); await shown(page, "local");
+  await expect(tab(page, "对象存储")).toBeFocused(); await shown(page, "storage");
   await page.keyboard.press("ArrowUp");
   await expect(tab(page, "随机壁纸")).toBeFocused();
   await page.keyboard.press("Home");
-  await expect(tab(page, "本地图库")).toBeFocused();
-  await expect.poll(() => new URL(page.url()).searchParams.get("tab")).toBe("local");
+  await expect(tab(page, "对象存储")).toBeFocused();
+  await expect.poll(() => new URL(page.url()).searchParams.get("tab")).toBe("storage");
   // Only the chosen tab is in the Tab order; the next Tab goes into its card.
-  await expect(tab(page, "对象存储")).toHaveAttribute("tabindex", "-1");
+  await expect(tab(page, "识别服务")).toHaveAttribute("tabindex", "-1");
   await page.keyboard.press("Tab");
-  expect(await page.evaluate(() => !!document.activeElement?.closest("#settings-panel-local"))).toBe(true);
+  expect(await page.evaluate(() => !!document.activeElement?.closest("#settings-panel-storage"))).toBe(true);
   expect(await page.evaluate(() => getComputedStyle(document.activeElement!).outlineStyle !== "none" || getComputedStyle(document.activeElement!).boxShadow !== "none")).toBe(true);
 });
 
@@ -130,22 +128,22 @@ test("settings 04 wide screens: a column of buttons beside one card, centred, st
   }
 });
 
-test("settings 05 narrow screens: one row of four equal buttons, icon over name, no sideways scroll", async ({ page }) => {
+test("settings 05 narrow screens: one row of three equal buttons, icon over name, no sideways scroll", async ({ page }) => {
   for (const [width, height] of [[320, 700], [375, 812], [768, 1024]]) {
     await page.setViewportSize({ width, height });
     await page.goto("/?view=settings");
-    await expect(page.locator("#local-count")).toBeVisible();
+    await expect(page.locator("#s3-add")).toBeVisible();
     const row = await page.evaluate(() => [...document.querySelectorAll('[role="tab"]')].map(el => {
       const box = el.getBoundingClientRect(), icon = el.querySelector("svg")!.getBoundingClientRect(), name = el.querySelector("span")!.getBoundingClientRect();
       return { top: box.top, width: box.width, height: box.height, iconAbove: icon.bottom <= name.top + 1, fits: name.width <= box.width };
     }));
-    expect(row).toHaveLength(4);
+    expect(row).toHaveLength(3);
     for (const item of row) {
       expect(Math.abs(item.top - row[0].top)).toBeLessThan(1); expect(Math.abs(item.width - row[0].width)).toBeLessThan(1);
       expect(item.height).toBeGreaterThanOrEqual(44); expect(item.iconAbove).toBe(true); expect(item.fits).toBe(true);
     }
     // The row sits above the card.
-    const card = (await page.locator("#settings-panel-local").boundingBox())!;
+    const card = (await page.locator("#settings-panel-storage").boundingBox())!;
     expect(row[0].top + row[0].height).toBeLessThanOrEqual(card.y);
     await noOverflow(page);
     for (const mode of ["light", "dark"] as const) { await theme(page, mode); await page.screenshot({ path: `${screenshots}/settings-${width}-${mode}.png` }); }
@@ -173,19 +171,18 @@ test("settings 06 the buttons stay in view while scrolling; switching starts at 
 });
 
 test("settings 07 only a failed scan is flagged on its button", async ({ page }) => {
-  let fail: "" | "local" | "storage" = "";
+  let fail = false;
   await page.route("**/api/settings", async route => {
     const response = await route.fetch(); const data = await response.json();
-    if (fail === "local") data.local.status = { at: new Date().toISOString(), seen: 0, err: "目录无法读取" };
-    if (fail === "storage") data.storages = [{ id: 99, name: "坏掉的存储", endpoint: "http://127.0.0.1:1", region: "", bucket: "b", prefix: "", accessKey: "k", addressing: "auto", listV1: false, directOriginal: false, publicEndpoint: "", hasSecret: true, photos: 0, broken: 0, status: { at: new Date().toISOString(), seen: 0, err: "连接被拒绝" } }];
+    if (fail) data.storages = [{ id: 99, name: "坏掉的存储", endpoint: "http://127.0.0.1:1", region: "", bucket: "b", prefix: "", accessKey: "k", addressing: "auto", listV1: false, directOriginal: false, publicEndpoint: "", hasSecret: true, photos: 0, broken: 0, status: { at: new Date().toISOString(), seen: 0, err: "连接被拒绝" } }];
     await route.fulfill({ response, json: data });
   });
   await page.goto("/?view=settings");
-  await expect(page.locator("#local-count")).toBeVisible();
+  await expect(page.locator("#s3-add")).toBeVisible();
   await expect(page.locator(".settings-tab-alert")).toHaveCount(0);
   // 识别服务 is not configured in the fixture, and that is not flagged either.
   await expect(page.locator("#recognizer-state")).toHaveText("未配置");
-  fail = "storage"; await page.reload();
+  fail = true; await page.reload();
   const storage = page.getByRole("tab", { name: /^对象存储\s*，扫描失败$/ });
   await expect(storage).toBeVisible();
   await expect(storage.locator(".settings-tab-alert")).toBeVisible();
@@ -196,9 +193,8 @@ test("settings 07 only a failed scan is flagged on its button", async ({ page })
   await expect(storage.locator(".settings-tab-alert")).toBeVisible();
   await page.screenshot({ path: `${screenshots}/settings-alert-375.png` });
   await page.setViewportSize({ width: 1440, height: 1000 });
-  fail = "local"; await page.reload();
-  await expect(page.getByRole("tab", { name: /^本地图库\s*，扫描失败$/ })).toBeVisible();
-  await expect(page.locator(".settings-tab-alert")).toHaveCount(1);
+  fail = false; await page.reload();
+  await expect(page.locator(".settings-tab-alert")).toHaveCount(0);
   await page.screenshot({ path: `${screenshots}/settings-alert-1440.png` });
 });
 
@@ -241,16 +237,36 @@ test("settings 09 the buttons show while loading; a failed read is reported besi
     await held; await route.continue();
   });
   await page.goto("/?view=settings");
-  await expect(page.getByRole("tab")).toHaveCount(4);
+  await expect(page.getByRole("tab")).toHaveCount(3);
   await expect(page.getByRole("status", { name: "正在读取设置" })).toBeVisible();
   release();
-  await expect(page.locator("#local-count")).toBeVisible();
+  await expect(page.locator("#s3-add")).toBeVisible();
   await expect(page.getByRole("status", { name: "正在读取设置" })).toHaveCount(0);
   mode = "fail"; await page.reload();
   const alert = page.locator(".settings-content").getByText("设置暂时读不出来", { exact: true });
   await expect(alert).toBeVisible();
-  await expect(page.getByRole("tab")).toHaveCount(4);
+  await expect(page.getByRole("tab")).toHaveCount(3);
   mode = "slow"; release();
   await page.getByRole("button", { name: "重试", exact: true }).click();
-  await expect(page.locator("#local-count")).toBeVisible();
+  await expect(page.locator("#s3-add")).toBeVisible();
+});
+
+test("settings 09 storage card shows what the image service did since it started", async ({ page }) => {
+  const photo = (await (await page.request.get("/api/photos?limit=1")).json()).photos[0];
+  expect((await page.request.get(photo.src, { maxRedirects: 0 })).status()).toBe(302);
+  await page.goto("/?view=settings&tab=storage");
+  const note = page.locator("#service-note");
+  await expect(note).toContainText(/启动以来：查看原图 [1-9][\d,]* 次，访问分享链接 [\d,]+ 次，取随机壁纸 [\d,]+ 次。/);
+
+  await page.route("**/api/settings", async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    await route.fulfill({ response, json: { ...body, service: { since: body.service.since, responses: { share: { "302": 1234, "404": 5 } }, missing: 2, signFailures: 1 } } });
+  });
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.reload();
+  await expect(note).toContainText("查看原图 0 次，访问分享链接 1,234 次，取随机壁纸 0 次。");
+  await expect(note.locator(".source-broken")).toHaveText("2 次读不到缩略图或壁纸，已自动重做；1 次未能打开原图。");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+  await page.screenshot({ path: `${screenshots}/settings-service-320.png` });
 });

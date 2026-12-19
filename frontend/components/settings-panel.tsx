@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { Check, CircleAlert, Cloud, Copy, FolderHeart, Pencil, Plus, RefreshCw, Shuffle, Sparkles, Trash2, type LucideIcon } from "lucide-react";
-import { api, formatTime, humanSize, type EventState, type Settings, type SourceStatus, type Storage, type StorageInput, type WallpaperStats } from "@/lib/api";
+import { Check, CircleAlert, Cloud, Copy, Pencil, Plus, RefreshCw, Shuffle, Sparkles, Trash2, type LucideIcon } from "lucide-react";
+import { api, formatTime, humanSize, type EventState, type ServiceTotals, type Settings, type SourceStatus, type Storage, type StorageInput, type WallpaperStats } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -17,7 +17,7 @@ import { RecognizerCard } from "@/components/recognizer-settings";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
 
-const blank: StorageInput = { id: 0, name: "", endpoint: "", region: "", bucket: "", prefix: "", accessKey: "", secretKey: "", addressing: "auto", listV1: false, directOriginal: false, publicEndpoint: "" };
+const blank: StorageInput = { id: 0, name: "", endpoint: "", region: "", bucket: "", prefix: "", accessKey: "", secretKey: "", addressing: "auto", listV1: false, directOriginal: true, publicEndpoint: "" };
 type TextKey = Exclude<keyof StorageInput, "id" | "listV1" | "directOriginal">;
 const labels: Partial<Record<TextKey, string>> = { endpoint: "Endpoint", bucket: "Bucket", accessKey: "Access Key", secretKey: "Secret Key" };
 const addressingChoices = [{ value: "auto", label: "自动（推荐）" }, { value: "path", label: "路径：endpoint/bucket" }, { value: "virtual", label: "虚拟主机：bucket.endpoint" }];
@@ -32,6 +32,11 @@ function EventsNote({ events, scanEvery }: { events?: EventState; scanEvery: num
   if (!events?.enabled) return <p className="scan-note" id="events-note">新照片在每 {scanInterval(scanEvery)}一次的自动扫描中加入。</p>;
   const last = events.lastAt && new Date(events.lastAt).getFullYear() > 2000 ? `，最近一次 ${formatTime(events.lastAt)}` : "，还没有收到";
   return <p className="scan-note" id="events-note">上传通知已开启{last}；另每 {scanInterval(scanEvery)}核对一次。{events.lastErr && <span className="source-broken">最近一次处理失败：{events.lastErr}</span>}</p>;
+}
+function ServiceNote({ service }: { service: ServiceTotals }) {
+  const opened = (entrance: keyof ServiceTotals["responses"]) => (service.responses[entrance]?.["302"] || 0).toLocaleString("zh-CN");
+  const faults = [service.missing > 0 && `${service.missing.toLocaleString("zh-CN")} 次读不到缩略图或壁纸，已自动重做`, service.signFailures > 0 && `${service.signFailures.toLocaleString("zh-CN")} 次未能打开原图`].filter(Boolean);
+  return <p className="scan-note" id="service-note"><span>{formatTime(service.since)} 启动以来：查看原图 {opened("original")} 次，访问分享链接 {opened("share")} 次，取随机壁纸 {opened("random")} 次。{faults.length > 0 && <span className="source-broken">{faults.join("；")}。</span>}</span></p>;
 }
 function SourceState({ status }: { status?: SourceStatus }) {
   return <div className="source-state">
@@ -94,10 +99,9 @@ function WallpaperCard({ stats, busy }: { stats: WallpaperStats; busy: boolean }
 }
 
 // One sub-page per card. The address keeps the open one; the page always starts
-// on 本地图库 otherwise.
-type Tab = "local" | "storage" | "recognizer" | "wallpaper";
+// on 对象存储 otherwise.
+type Tab = "storage" | "recognizer" | "wallpaper";
 const tabs: { id: Tab; label: string; icon: LucideIcon }[] = [
-  { id: "local", label: "本地图库", icon: FolderHeart },
   { id: "storage", label: "对象存储", icon: Cloud },
   { id: "recognizer", label: "识别服务", icon: Sparkles },
   { id: "wallpaper", label: "随机壁纸", icon: Shuffle },
@@ -105,7 +109,7 @@ const tabs: { id: Tab; label: string; icon: LucideIcon }[] = [
 const isTab = (value: string | null): value is Tab => tabs.some(item => item.id === value);
 
 export default function SettingsPanel() {
-  const [tab, setTab] = useState<Tab>("local");
+  const [tab, setTab] = useState<Tab>("storage");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [loadError, setLoadError] = useState("");
   const [editing, setEditing] = useState<Storage | null | undefined>(undefined);
@@ -217,10 +221,8 @@ export default function SettingsPanel() {
   }
 
   // Only a failed scan is flagged on its button; normal states stay quiet.
-  const failed: Partial<Record<Tab, boolean>> = { local: !!settings?.local.status?.err, storage: !!settings?.storages.some(storage => storage.status?.err) };
-  // 本地图库 has no control inside, so its panel takes the Tab stop itself, as
-  // the tabs pattern asks; the other panels start with their own controls.
-  const panel = (id: Tab) => ({ role: "tabpanel", id: "settings-panel-" + id, "aria-labelledby": "settings-tab-" + id, hidden: tab !== id, tabIndex: id === "local" ? 0 : undefined });
+  const failed: Partial<Record<Tab, boolean>> = { storage: !!settings?.storages.some(storage => storage.status?.err) };
+  const panel = (id: Tab) => ({ role: "tabpanel", id: "settings-panel-" + id, "aria-labelledby": "settings-tab-" + id, hidden: tab !== id });
   return <div id="settings" className="settings-shell">
     <div className="settings-layout">
       <div className="settings-tabs" role="tablist" aria-label="设置分类" onKeyDown={moveTab}>
@@ -233,24 +235,16 @@ export default function SettingsPanel() {
         {loadError && <Alert variant="destructive"><CircleAlert aria-hidden="true" /><AlertTitle>设置暂时读不出来</AlertTitle><AlertDescription>{loadError}<Button variant="outline" onClick={load}><RefreshCw data-icon="inline-start" aria-hidden="true" />重试</Button></AlertDescription></Alert>}
         {!settings && !loadError && <div aria-label="正在读取设置" role="status"><Skeleton className="h-64" /></div>}
         {settings && <>
-          <div {...panel("local")}><Card className="source-card">
-            <CardHeader><CardTitle><h2><FolderHeart aria-hidden="true" />本地图库</h2></CardTitle><CardAction><Badge variant="outline">可上传</Badge></CardAction></CardHeader>
-            <CardContent><dl className="source-facts">
-              <div><dt>照片</dt><dd id="local-count"><Count photos={settings.local.photos} broken={settings.local.broken} /></dd></div>
-              <div><dt>宿主机目录</dt><dd id="local-host">{settings.local.hostDir || "未提供，见服务器 PHOTOS_DIR 配置"}</dd></div>
-              <div><dt>容器内目录</dt><dd id="local-container">{settings.local.containerDir || "/photos"}</dd></div>
-              <div><dt>最近扫描</dt><dd id="local-scan"><SourceState status={settings.local.status} /></dd></div>
-            </dl></CardContent>
-          </Card></div>
           <div {...panel("storage")}><Card className="source-card">
             <CardHeader><CardTitle><h2><Cloud aria-hidden="true" />对象存储</h2></CardTitle><CardAction>{editing === undefined && <Button ref={addButton} id="s3-add" onClick={event => openEditor(null, event.currentTarget)} disabled={!!pending}><Plus data-icon="inline-start" aria-hidden="true" />添加对象存储</Button>}</CardAction></CardHeader>
             <CardContent>
               <EventsNote events={settings.events} scanEvery={settings.scanEvery} />
+              <ServiceNote service={settings.service} />
               {(settings.scan.scanning || settings.scan.queued) && <p className="scan-note" role="status"><Spinner aria-hidden="true" />正在整理新照片，完成后状态会自动更新。</p>}
               <div id="s3-list" className="storage-list">
                 {!settings.storages.length && <Empty><EmptyHeader><EmptyMedia variant="icon"><Cloud aria-hidden="true" /></EmptyMedia><EmptyTitle>还没有云端来源</EmptyTitle><EmptyDescription>添加一个对象存储，把云端的照片一起收进相册。</EmptyDescription></EmptyHeader></Empty>}
                 {settings.storages.map(storage => <article className="storage-row" key={storage.id}>
-                  <div className="storage-main"><h3>{storage.name}</h3><p className="storage-location">{storage.bucket}{storage.prefix ? "/" + storage.prefix : ""} · {new URL(storage.endpoint).host}{storage.directOriginal && " · 大图直连 " + new URL(storage.publicEndpoint || storage.endpoint).host}</p><p className="storage-count"><Count photos={storage.photos} broken={storage.broken} /></p><SourceState status={storage.status} /></div>
+                  <div className="storage-main"><h3>{storage.name}</h3><p className="storage-location">{storage.bucket}{storage.prefix ? "/" + storage.prefix : ""} · {new URL(storage.endpoint).host}{" · 大图直连 " + new URL(storage.publicEndpoint || storage.endpoint).host}</p><p className="storage-count"><Count photos={storage.photos} broken={storage.broken} /></p><SourceState status={storage.status} /></div>
                   <div className="storage-actions"><Button variant="outline" aria-label={"编辑 " + storage.name} disabled={!!pending} onClick={event => openEditor(storage, event.currentTarget)}><Pencil data-icon="inline-start" aria-hidden="true" />编辑</Button><Button variant="destructive" aria-label={"删除 " + storage.name} disabled={!!pending} onClick={() => remove(storage)}><Trash2 data-icon="inline-start" aria-hidden="true" />删除</Button></div>
                 </article>)}
               </div>
@@ -265,10 +259,9 @@ export default function SettingsPanel() {
                   <StorageField name="secretKey" label="Secret Key" value={values.secretKey} onChange={change} password required={!editing} error={errors.secretKey} helper={editing ? "已保存，留空表示不修改" : "只保存在服务器，保存后不会返回"} disabled={!!pending} />
                 </FieldGroup>
                 <FieldSet className="advanced-fields"><FieldLegend className="sr-only">大图直连</FieldLegend>
-                  <Field orientation="horizontal" data-disabled={!!pending}><Checkbox id="s3-directOriginal" name="directOriginal" checked={values.directOriginal} disabled={!!pending} onCheckedChange={checked => setValues(previous => ({ ...previous, directOriginal: checked }))} /><FieldLabel htmlFor="s3-directOriginal">大图由浏览器直接从存储读取，不经过本服务转发</FieldLabel></Field>
-                  {values.directOriginal && <FieldGroup className="storage-fields">
-                    <StorageField name="publicEndpoint" label="浏览器访问地址" value={values.publicEndpoint} onChange={change} helper="浏览器能打开的存储地址，留空则与 Endpoint 相同；Endpoint 填的是服务器内网地址时必须填写" disabled={!!pending} />
-                  </FieldGroup>}
+                  <FieldGroup className="storage-fields">
+                    <StorageField name="publicEndpoint" label="浏览器访问地址" value={values.publicEndpoint} onChange={change} helper="留空则与 Endpoint 相同。Endpoint 为服务器内网地址时，填写浏览器能访问的 HTTPS 地址。" disabled={!!pending} />
+                  </FieldGroup>
                 </FieldSet>
                 <details className="advanced-settings" open={advanced} onToggle={event => setAdvanced(event.currentTarget.open)}>
                   <summary>高级设置</summary><FieldSet className="advanced-fields"><FieldLegend className="sr-only">对象存储高级设置</FieldLegend><FieldGroup className="storage-fields">

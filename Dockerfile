@@ -21,6 +21,6 @@ FROM alpine:3.22
 RUN apk add --no-cache tzdata wget
 WORKDIR /app
 COPY --from=build /out/bijin /app/bijin
-ENV PHOTOS_DIR=/photos DATA_DIR=/data LISTEN=:5001 TZ=Asia/Shanghai
+ENV DATA_DIR=/data LISTEN=:5001 TZ=Asia/Shanghai
 EXPOSE 5001 5002
 ENTRYPOINT ["/app/bijin"]

@@ -100,6 +100,15 @@ func (s *store) wallSelection(index *wallIndex, f wallFilter) ([]int, error) {
 // variants. Details are fetched live, so an old candidate cannot serve an
 // invalid version, a deleted photo, or a photo that no longer matches.
 func (s *store) randomWallpaper(f wallFilter) (wallpaper, bool, error) {
+	return s.randomWallpaperExcept(f, nil)
+}
+
+type wallReference struct {
+	photoID int64
+	profile string
+}
+
+func (s *store) randomWallpaperExcept(f wallFilter, excluded map[wallReference]bool) (wallpaper, bool, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		index, err := s.wallIndex()
 		if err != nil {
@@ -109,6 +118,19 @@ func (s *store) randomWallpaper(f wallFilter) (wallpaper, bool, error) {
 		if err != nil {
 			return wallpaper{}, false, err
 		}
+		if len(excluded) != 0 {
+			remaining := make([]int, 0, len(selected))
+			for _, i := range selected {
+				group := index.photos[i]
+				for _, v := range group.variants {
+					if v.matches(f) && !excluded[wallReference{group.id, v.profile}] {
+						remaining = append(remaining, i)
+						break
+					}
+				}
+			}
+			selected = remaining
+		}
 		if len(selected) == 0 {
 			return wallpaper{}, false, nil
 		}
@@ -116,7 +138,7 @@ func (s *store) randomWallpaper(f wallFilter) (wallpaper, bool, error) {
 		var chosen wallCandidate
 		matches := 0
 		for _, v := range group.variants {
-			if v.matches(f) {
+			if v.matches(f) && !excluded[wallReference{group.id, v.profile}] {
 				matches++
 				if rand.IntN(matches) == 0 {
 					chosen = v

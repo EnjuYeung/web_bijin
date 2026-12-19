@@ -155,7 +155,11 @@ func (p *photoProcessor) encodeLater(ctx context.Context, job laterWallpapers) (
 	}
 	ctx, cancel := context.WithTimeout(ctx, imageReadTimeout)
 	defer cancel()
-	return encodeWallpapers(ctx, img)
+	profiles, err := p.missingWallpapers(job.photo)
+	if err != nil {
+		return nil, err
+	}
+	return encodeWallpapers(ctx, img, profiles)
 }
 
 // stillPublished checks the index still has this version of the photo. A
@@ -165,7 +169,7 @@ func (p *photoProcessor) stillPublished(want photo) error {
 	if err != nil {
 		return err
 	}
-	if !ok || current.Broken || current.sourceKey() != want.sourceKey() || current.SourceVersion != want.SourceVersion {
+	if !ok || current.Broken || current.sourceKey() != want.sourceKey() || current.SourceVersion != want.SourceVersion || current.Size != want.Size || current.VersionID != want.VersionID {
 		return errLaterSkipped
 	}
 	return nil

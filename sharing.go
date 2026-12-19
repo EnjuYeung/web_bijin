@@ -9,33 +9,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/minio/minio-go/v7"
 )
 
-// Each snapshot copies a whole original into a temporary file. Visitors of
-// share links and the owner's own copying (one photo or a batch) take turns in
-// separate slots, so a burst of visitors never keeps the owner waiting.
+// Separate source-check limits let the owner manage a permit while visitors
+// are waiting on the object store.
 type shareAPI struct {
 	store   *store
 	sources *sourceSet
-	tempDir string
 	public  slots
 	owner   slots
+	// learnFormat reads the first bytes of an original indexed before formats
+	// were recorded; every other share only needs its metadata.
+	learnFormat func(context.Context, photo) (string, error)
 }
 
-func newShareAPI(st *store, sources *sourceSet, tempDir string) *shareAPI {
-	return &shareAPI{store: st, sources: sources, tempDir: tempDir, public: make(slots, 2), owner: make(slots, 2)}
+func newShareAPI(st *store, sources *sourceSet) *shareAPI {
+	return &shareAPI{store: st, sources: sources, public: make(slots, 8), owner: make(slots, 2)}
 }
 
-// slots bounds how many snapshots run at once.
 type slots chan struct{}
 
 func (s slots) acquire(ctx context.Context) (release func(), err error) {
@@ -81,17 +79,7 @@ func (a *shareAPI) get(w http.ResponseWriter, r *http.Request) {
 		a.failure(w, r, p.ID, err)
 		return
 	}
-	if sh.Token != "" && a.checkSource(r.Context(), p, sh) == sourceChanged {
-		if err := a.store.retireShare(sh.Token); err != nil {
-			a.failure(w, r, p.ID, err)
-			return
-		}
-		sh, err = a.store.shareForPhoto(p.ID)
-		if err != nil {
-			a.failure(w, r, p.ID, err)
-			return
-		}
-	}
+
 	a.state(w, p, sh)
 }
 
@@ -139,21 +127,85 @@ const (
 	sourceChanged // gone, moved or holding another version than the permit
 )
 
-// checkSource compares a permit with what its source holds now, without
-// reading the original.
-func (a *shareAPI) checkSource(ctx context.Context, p photo, sh photoShare) sourceCheck {
-	scope, scopeErr := a.scope(p.sourceKey())
-	object, statErr := a.sources.Stat(ctx, p.sourceKey())
-	switch {
-	case errors.Is(scopeErr, errSourceNotConfigured) || errors.Is(statErr, errSourceNotConfigured) || isNotFound(statErr):
-		return sourceChanged
-	case scopeErr != nil || statErr != nil:
-		return sourceUnknown
-	case scope != sh.Scope || object.Version != sh.SourceVersion || object.Size != sh.Size:
-		return sourceChanged
+// checkOriginal uses the source resolved for this request, so changing a
+// storage's address during HEAD cannot transfer a permit to the new source.
+func (a *shareAPI) checkOriginal(ctx context.Context, p photo, permit photoShare) (*s3PhotoSource, sourceObject, string, error) {
+	src, rel, err := a.sources.originalSource(p.sourceKey())
+	if err != nil {
+		return nil, sourceObject{}, "", err
 	}
-	return sourceCurrent
+	if !src.matchesIndexedKey(p, rel) {
+		return nil, sourceObject{}, "", errSourceChanged
+	}
+	scope := storageScope(src.cfg)
+	if permit.Token != "" && (permit.Scope != scope || permit.SourceKey != p.sourceKey()) {
+		return nil, sourceObject{}, "", errSourceChanged
+	}
+	ctx, cancel := context.WithTimeout(ctx, imageReadTimeout)
+	defer cancel()
+	start := time.Now()
+	object, err := src.Stat(ctx, rel)
+	slog.Info("share source check", "photo", p.ID, "ms", time.Since(start).Milliseconds(), "ok", err == nil)
+	if err != nil {
+		return nil, sourceObject{}, "", err
+	}
+	if !a.sources.stillSource(p.sourceKey(), src) {
+		return nil, sourceObject{}, "", errSourceUnconfirmed
+	}
+	if object.Version != p.SourceVersion || object.Size != p.Size || object.Size <= 0 ||
+		(permit.Token != "" && (permit.SourceVersion != object.Version || permit.Size != object.Size ||
+			(permit.VersionID != "" && permit.VersionID != object.VersionID))) ||
+		(p.VersionID != "" && p.VersionID != object.VersionID) {
+		return nil, sourceObject{}, "", errSourceChanged
+	}
+	return src, object, scope, nil
 }
+
+func (a *shareAPI) checkSource(ctx context.Context, p photo, sh photoShare) sourceCheck {
+	_, _, _, err := a.checkOriginal(ctx, p, sh)
+	switch {
+	case err == nil:
+		return sourceCurrent
+	case shareSourceChanged(err):
+		return sourceChanged
+	default:
+		return sourceUnknown
+	}
+}
+
+func (a *shareAPI) prepare(ctx context.Context, p photo, current photoShare) (photoShare, error) {
+	release, err := a.owner.acquire(ctx)
+	if err != nil {
+		return photoShare{}, err
+	}
+	defer release()
+	_, object, scope, err := a.checkOriginal(ctx, p, current)
+	if err != nil {
+		return photoShare{}, err
+	}
+	mime := p.MIME
+	if mime == "" && current.Token != "" {
+		mime = current.MIME
+	}
+	if mime == "" && a.learnFormat != nil {
+		if mime, err = a.learnFormat(ctx, p); err != nil {
+			return photoShare{}, err
+		}
+	}
+	extension := imageExtension(mime)
+	if extension == "" {
+		return photoShare{}, errOriginalFormatUnknown
+	}
+	var token [32]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return photoShare{}, err
+	}
+	return photoShare{Token: base64.RawURLEncoding.EncodeToString(token[:]), SourceKey: p.sourceKey(),
+		SourceVersion: p.SourceVersion, VersionID: object.VersionID,
+		Scope: scope, MIME: mime, Extension: extension, Size: object.Size}, nil
+}
+
+var errOriginalFormatUnknown = errors.New("indexed original MIME is unavailable")
 
 func (a *shareAPI) create(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -165,15 +217,17 @@ func (a *shareAPI) create(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	release, err := a.owner.acquire(r.Context())
+	current, err := a.store.shareForPhoto(p.ID)
 	if err != nil {
+		a.failure(w, r, p.ID, err)
 		return
 	}
-	defer release()
-	snapshot, err := a.snapshot(r.Context(), p)
+	if current.Generation != *body.Generation && !(current.Token != "" && current.Generation == *body.Generation+1) {
+		a.failure(w, r, p.ID, errShareStateChanged)
+		return
+	}
+	fresh, err := a.prepare(r.Context(), p, current)
 	if err != nil {
-		// Only the permit this request was about may end here. Looking up the
-		// photo's permit afresh could find one opened after a same-name swap.
 		if shareSourceChanged(err) {
 			if retireErr := a.store.retireStaleShare(p, *body.Generation); retireErr != nil {
 				err = retireErr
@@ -182,16 +236,7 @@ func (a *shareAPI) create(w http.ResponseWriter, r *http.Request) {
 		a.failure(w, r, p.ID, err)
 		return
 	}
-	defer snapshot.file.Close()
-	var token [32]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		a.failure(w, r, p.ID, err)
-		return
-	}
-	sh, err := a.store.saveShare(p, *body.Generation, photoShare{
-		Token: base64.RawURLEncoding.EncodeToString(token[:]), SourceKey: p.sourceKey(), SourceVersion: p.SourceVersion,
-		Scope: snapshot.scope, Digest: snapshot.digest, MIME: snapshot.mime, Extension: snapshot.extension, Size: snapshot.size,
-	})
+	sh, err := a.store.saveShare(p, *body.Generation, fresh)
 	if err != nil {
 		a.failure(w, r, p.ID, err)
 		return
@@ -223,139 +268,23 @@ func shareSourceChanged(err error) bool {
 
 func (a *shareAPI) failure(w http.ResponseWriter, r *http.Request, id int64, err error) {
 	w.Header().Set("Cache-Control", "no-store")
-	code, message := http.StatusBadGateway, "暂时无法读取原图，请稍后重试"
+	code, message := http.StatusServiceUnavailable, "暂时无法读取原图，请稍后重试"
 	if errors.Is(err, errShareStateChanged) {
 		code, message = http.StatusConflict, "分享状态已改变，请重新核对后操作"
 	} else if shareSourceChanged(err) {
 		code, message = http.StatusConflict, "原图已改变或移走，请刷新图片后重新分享"
+	} else if errors.Is(err, errOriginalFormatUnknown) {
+		message = "原图格式待核对，请稍后重试"
 	} else if r.Context().Err() == nil {
-		slog.Warn("share original", "id", id, "err", err)
+		slog.Warn("share original", "photo", id, "error_type", fmt.Sprintf("%T", err))
 	}
 	writeJSON(w, code, map[string]string{"error": message})
-}
-
-// Scope survives restarts, but changes when a source is pointed elsewhere.
-func (a *shareAPI) scope(key string) (string, error) {
-	source, _, err := a.sources.resolve(key)
-	if err != nil {
-		return "", err
-	}
-	identity := keyOwner(key)
-	switch source := source.(type) {
-	case *localPhotoSource:
-		identity += ":" + source.root
-	case *s3PhotoSource:
-		identity += ":" + source.cfg.Endpoint + ":" + source.cfg.Bucket + ":" + source.cfg.Prefix
-	default:
-		identity += fmt.Sprintf(":%T", source) // controlled test sources
-	}
-	digest := sha256.Sum256([]byte(identity))
-	return hex.EncodeToString(digest[:]), nil
-}
-
-type shareSnapshot struct {
-	file                           *os.File
-	digest, scope, mime, extension string
-	size                           int64
-}
-
-type shareReader struct {
-	context.Context
-	io.Reader
-}
-
-func (r shareReader) Read(b []byte) (int, error) {
-	if err := r.Err(); err != nil {
-		return 0, err
-	}
-	return r.Reader.Read(b)
-}
-
-// Hash and serve the same anonymous file. Reopening the original after a hash
-// would let an in-place writer substitute bytes between validation and output.
-func (a *shareAPI) snapshot(ctx context.Context, p photo) (*shareSnapshot, error) {
-	ctx, cancel := context.WithTimeout(ctx, imageReadTimeout)
-	defer cancel()
-	scope, err := a.scope(p.sourceKey())
-	if err != nil {
-		return nil, err
-	}
-	object, err := a.sources.Stat(ctx, p.sourceKey())
-	if err != nil {
-		return nil, err
-	}
-	if object.Version != p.SourceVersion || object.Size != p.Size || object.Size <= 0 {
-		return nil, errSourceChanged
-	}
-	source, err := a.sources.OpenVersion(ctx, object)
-	if err != nil {
-		return nil, err
-	}
-	defer source.Close()
-	if err := os.MkdirAll(a.tempDir, 0o700); err != nil {
-		return nil, err
-	}
-	file, err := os.CreateTemp(a.tempDir, ".original-*")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Remove(file.Name()); err != nil {
-		file.Close()
-		return nil, err
-	}
-	keep := false
-	defer func() {
-		if !keep {
-			file.Close()
-		}
-	}()
-	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(file, hash), shareReader{ctx, io.LimitReader(source, object.Size+1)})
-	if err != nil {
-		return nil, err
-	}
-	if n != object.Size {
-		return nil, errSourceChanged
-	}
-	current, err := a.sources.Stat(ctx, p.sourceKey())
-	if err != nil {
-		return nil, err
-	}
-	if current.Version != object.Version || current.Size != object.Size {
-		return nil, errSourceChanged
-	}
-	currentScope, err := a.scope(p.sourceKey())
-	if err != nil {
-		return nil, err
-	}
-	if currentScope != scope {
-		return nil, errSourceChanged
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	_, format, err := image.DecodeConfig(file)
-	if err != nil {
-		return nil, errSourceChanged
-	}
-	extensions := map[string]string{"jpeg": "jpg", "png": "png", "gif": "gif", "webp": "webp"}
-	extension, ok := extensions[format]
-	if !ok {
-		return nil, errSourceChanged
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	keep = true
-	return &shareSnapshot{file: file, digest: hex.EncodeToString(hash.Sum(nil)), scope: scope, mime: "image/" + format, extension: extension, size: n}, nil
 }
 
 func (a *shareAPI) media(w http.ResponseWriter, r *http.Request) {
 	publicHeaders(w)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	name := r.PathValue("name")
 	token, extension, found := strings.Cut(name, ".")
 	if !found || len(token) != base64.RawURLEncoding.EncodedLen(32) {
@@ -390,7 +319,7 @@ func (a *shareAPI) media(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	snapshot, err := a.snapshot(r.Context(), p)
+	src, object, _, err := a.checkOriginal(forVisitor(r.Context()), p, sh)
 	if err != nil {
 		if shareSourceChanged(err) {
 			a.retireMedia(w, r, sh)
@@ -399,26 +328,25 @@ func (a *shareAPI) media(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	defer snapshot.file.Close()
-	if snapshot.digest != sh.Digest || snapshot.scope != sh.Scope || snapshot.size != sh.Size || snapshot.mime != sh.MIME {
-		a.retireMedia(w, r, sh)
+	dest, err := src.signOriginal(r.Context(), originalKey{rel: object.RelPath, version: object.Version,
+		versionID: object.VersionID, method: r.Method}, sh.MIME, sharedOriginal)
+	if err != nil {
+		service.add(func(t *serviceTotals) { t.SignFailures++ })
+		slog.Warn("sign shared original", "photo", p.ID, "error_type", fmt.Sprintf("%T", err))
+		http.Error(w, "image unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	// Stop/deletion may have happened during the source read; check once more
-	// before any HEAD, Range, conditional response or original bytes are sent.
 	current, err := a.store.shareForToken(token)
 	if err != nil {
 		http.Error(w, "image unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if current.Token == "" {
+	if current != sh || !a.sources.stillSource(p.sourceKey(), src) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", sh.MIME)
-	w.Header().Set("Content-Disposition", "inline")
-	w.Header().Set("ETag", `"`+sh.Digest+`"`)
-	http.ServeContent(w, r, "image."+sh.Extension, time.Time{}, snapshot.file)
+	w.Header().Set("Location", dest)
+	w.WriteHeader(http.StatusFound)
 }
 
 func (a *shareAPI) retireMedia(w http.ResponseWriter, r *http.Request, sh photoShare) {
