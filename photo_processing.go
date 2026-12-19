@@ -60,6 +60,9 @@ type photoProcessor struct {
 	later      sync.WaitGroup
 	repairCtx  context.Context
 	repairs    map[int64]chan struct{}
+	// formatResume is, by storage, the photo at which recording formats
+	// stopped after too many failures (legacy_original.go).
+	formatResume map[int64]int64
 }
 
 type photoLock struct {
@@ -71,7 +74,7 @@ func newPhotoProcessor(st *store, thumbs *thumbCache, sources *sourceSet, maxPix
 	thumbs.store = st
 	return &photoProcessor{store: st, thumbs: thumbs, sources: sources, maxPixels: maxPixels,
 		workers: thumbs.workers, keys: make(map[string]*photoLock), queued: make(map[queuedPhoto]int), laterLimit: laterBacklog,
-		repairCtx: context.Background(), repairs: make(map[int64]chan struct{})}
+		repairCtx: context.Background(), repairs: make(map[int64]chan struct{}), formatResume: make(map[int64]int64)}
 }
 
 func (p *photoProcessor) lock(ctx context.Context, key string) (func(), error) {
@@ -174,6 +177,13 @@ func (p *photoProcessor) validate(ctx context.Context, object sourceObject) erro
 	return ctx.Err()
 }
 
+// modifiedElsewhen compares a listed time with the indexed one. Listings and
+// HEAD round the same time differently, hence the second of tolerance.
+func modifiedElsewhen(object sourceObject, indexed photo) bool {
+	apart := object.Mtime.Unix() - indexed.MtimeUnix
+	return apart < -1 || apart > 1
+}
+
 func sameSourceVersion(want, current sourceObject) bool {
 	return want.Version == current.Version && (want.Size == 0 || current.Size == want.Size) &&
 		(want.VersionID == "" || current.VersionID == want.VersionID)
@@ -187,11 +197,30 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 		result.Err, result.Retryable = err, true
 		return result
 	}
+	scope, err := p.sources.scope(object.Key)
+	if err != nil {
+		return fail(err)
+	}
 	existing, ok, err := p.store.getBySourceKey(object.Key)
 	if err != nil {
 		return fail(err)
 	}
-	same := ok && existing.SourceVersion == object.Version && existing.Size == object.Size && (object.VersionID == "" || existing.VersionID == "" || existing.VersionID == object.VersionID)
+	same := ok && existing.SourceVersion == object.Version && existing.Size == object.Size
+	if same && existing.VersionID != "" {
+		if !object.Checked && modifiedElsewhen(object, existing) {
+			// The same bytes uploaded again keep their ETag but are a new version
+			// in a versioned bucket. Only this photo is asked about.
+			observed, err := p.stat(ctx, object.Key)
+			if err != nil {
+				return fail(err)
+			}
+			if !sameSourceVersion(object, observed) {
+				return fail(errSourceChanged)
+			}
+			object = observed
+		}
+		same = !object.Checked || object.VersionID == existing.VersionID
+	}
 	if same && existing.Broken && !retryInvalid {
 		result.Invalid = true
 		result.InvalidReason = existing.InvalidReason
@@ -212,7 +241,7 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 		}
 		pending := existing
 		pending.Broken, pending.SourceVersion = true, ""
-		if _, err := p.store.upsert(pending); err != nil {
+		if _, err := p.store.savePhoto(pending, scope, nil); err != nil {
 			return fail(err)
 		}
 	}
@@ -300,7 +329,7 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 			target.InvalidReason = pixelErr.message()
 			result.InvalidReason = target.InvalidReason
 		}
-		id, err := p.store.upsert(target)
+		id, err := p.store.savePhoto(target, scope, nil)
 		if err != nil {
 			return fail(err)
 		}
@@ -318,7 +347,7 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 			return fail(err)
 		}
 		err := p.thumbs.files.publish(d.thumb, d.tw, d.th, func(thumb derivative) error {
-			id, err := p.store.savePhoto(target, &thumb)
+			id, err := p.store.savePhoto(target, scope, &thumb)
 			target.ID = id
 			return err
 		})
@@ -328,6 +357,13 @@ func (p *photoProcessor) process(ctx context.Context, object sourceObject, work 
 		traceOf(ctx).inAlbum()
 	} else {
 		target = existing
+		if mime := imageMIME(format); target.MIME == "" && mime != "" {
+			// The whole original was just read; a GIF gets no wallpapers.
+			if err := p.store.recordFormat(ctx, target, mime); err != nil {
+				return fail(err)
+			}
+			target.MIME = mime
+		}
 	}
 	// This publication precedes wallpaper encoding; cached reads need no lock.
 	result.AlbumUsable = true

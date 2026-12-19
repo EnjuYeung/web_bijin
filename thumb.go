@@ -70,29 +70,56 @@ func (t *thumbCache) exists(p photo) bool {
 	return ready
 }
 
+// thumbReady is whether open would succeed; an error means the index could
+// not be asked.
 func (t *thumbCache) thumbReady(p photo) (bool, error) {
-	d, err := t.store.currentThumb(p.ID, p.SourceVersion)
-	if err == nil {
-		return t.files.ready(d), nil
+	f, _, err := t.open(p)
+	if errors.Is(err, errDerivativeUnavailable) {
+		return false, nil
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
 		return false, err
 	}
-	info, err := os.Stat(t.path(p))
-	return err == nil && info.Mode().IsRegular() && info.Size() > 0, nil
+	f.Close()
+	return true, nil
 }
 
+// open returns errDerivativeUnavailable when the file is missing or unusable.
 func (t *thumbCache) open(p photo) (*os.File, string, error) {
+	mime := "image/webp"
+	var f *os.File
 	d, err := t.store.currentThumb(p.ID, p.SourceVersion)
-	if err == nil {
-		f, err := t.files.open(d)
-		return f, "image/webp", err
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	switch {
+	case err == nil:
+		f, err = t.files.open(d)
+	case errors.Is(err, sql.ErrNoRows):
+		mime = "image/jpeg"
+		f, err = openOldThumb(t.path(p))
+	default:
 		return nil, "", err
 	}
-	f, err := os.Open(t.path(p))
-	return f, "image/jpeg", err
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %v", errDerivativeUnavailable, err)
+	}
+	return f, mime, nil
+}
+
+// openOldThumb opens a JPEG made before 2026-12-19. Its length is not
+// recorded, so only an empty file is known to be damaged.
+func openOldThumb(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && (!info.Mode().IsRegular() || info.Size() == 0) {
+		err = errors.New("empty or irregular thumbnail file")
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // decoded is one fully read, valid and upright source image with its

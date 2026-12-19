@@ -30,7 +30,8 @@ func newRouter(st *store, sc *scanner, thumbs *thumbCache, sources *sourceSet, t
 	mux := http.NewServeMux()
 	newUploadAPI(st, sc, sources).routes(mux, gate)
 	sharing := newShareAPI(st, sources)
-	sharing.learnFormat = sc.photos.learnOriginalFormat
+	sharing.learnFormat = sc.photos.learnCheckedFormat
+	sharing.resync = func(id int64) { sc.photos.repair(id) }
 	sharing.routes(mux, gate)
 	newBatchAPI(sharing).routes(mux, gate)
 	(&organizeAPI{store: st}).routes(mux, gate)
@@ -330,7 +331,8 @@ func handleThumb(w http.ResponseWriter, r *http.Request, photos *photoProcessor)
 		return
 	}
 	if err != nil {
-		http.Error(w, "thumb failed", http.StatusInternalServerError)
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "thumbnail temporarily unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("ETag", thumbnailETag(thumb.Photo))
@@ -389,7 +391,9 @@ func handleOriginal(w http.ResponseWriter, r *http.Request, st *store, source im
 		http.Error(w, "original temporarily unavailable", http.StatusBadGateway)
 		return
 	}
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	if imageExtension(p.MIME) != "" {
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+	}
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Location", link)
 	w.WriteHeader(http.StatusFound)

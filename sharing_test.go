@@ -721,3 +721,90 @@ func TestSharingDelayedFirstCopyCannotTargetReimportedPhoto(t *testing.T) {
 		t.Fatal("new explicit sharing failed")
 	}
 }
+
+// versionedHarness is a versioned bucket in which every photo is version 1.
+func versionedHarness(t *testing.T, names ...string) *shareHarness {
+	t.Helper()
+	h := newShareHarness(t, nil)
+	for i, name := range names {
+		h.fake.upload(name, "1", time.Unix(1700000000, 0))
+		if err := os.WriteFile(filepath.Join(h.root, name), tinyJPEG(32+i, 24), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.sc.run(context.Background())
+	if p := h.photo(t, names[0]); p.VersionID != "1" {
+		t.Fatalf("version %q indexed", p.VersionID)
+	}
+	return h
+}
+
+// The same bytes uploaded again keep their ETag and size; only the version
+// and the upload time are new.
+func TestScanNoticesSameBytesUploadedAsANewVersion(t *testing.T) {
+	h := versionedHarness(t, "a.jpg", "b.jpg", "c.jpg", "d.jpg")
+	ctx := context.Background()
+	link, other := h.share(t, "a.jpg"), h.share(t, "b.jpg")
+	start := len(h.fake.log())
+	h.sc.run(ctx)
+	if n := h.fake.sent(start, "HEAD"); n != 0 {
+		t.Fatalf("a scan without changes asked about %d photos", n)
+	}
+	h.fake.upload("a.jpg", "2", time.Unix(1700007200, 0))
+	start = len(h.fake.log())
+	h.sc.run(ctx)
+	if p := h.photo(t, "a.jpg"); p.VersionID != "2" || p.MtimeUnix != 1700007200 {
+		t.Fatalf("after the scan: version %q, time %d", p.VersionID, p.MtimeUnix)
+	}
+	for _, line := range h.fake.log()[start:] {
+		if strings.HasPrefix(line, "HEAD ") && !strings.HasPrefix(line, "HEAD /jan/a.jpg") {
+			t.Fatalf("asked about an unchanged photo: %s", line)
+		}
+	}
+	start = len(h.fake.log())
+	h.sc.run(ctx)
+	if n := h.fake.sent(start, "HEAD"); n != 0 {
+		t.Fatalf("the next scan asked about %d photos", n)
+	}
+	if res, _ := shareEntry(t, h.srv, nil, "GET", link.Path, nil, nil); res.StatusCode != http.StatusNotFound {
+		t.Fatalf("link to the old version answered %d", res.StatusCode)
+	}
+	if res, _ := shareEntry(t, h.srv, nil, "GET", other.Path, nil, nil); res.StatusCode != http.StatusFound {
+		t.Fatalf("another photo's link answered %d", res.StatusCode)
+	}
+	res, _ := shareEntry(t, h.srv, nil, "GET", h.share(t, "a.jpg").Path, nil, nil)
+	if dest, err := res.Location(); err != nil || dest.Query().Get("versionId") != "2" {
+		t.Fatalf("new link does not name the new version: %v", err)
+	}
+}
+
+// Sharing does not have to wait for a scan to find the new version.
+func TestRefusedShareIndexesTheNewVersion(t *testing.T) {
+	h := versionedHarness(t, "a.jpg")
+	p := h.photo(t, "a.jpg")
+	state := shareState(t, h.srv, h.cookie, p.ID)
+	h.fake.upload("a.jpg", "2", time.Unix(1700007200, 0))
+	res, _ := shareEntry(t, h.srv, h.cookie, "POST", fmt.Sprintf("/api/photos/%d/share", p.ID), map[string]any{"version": state.Version, "generation": state.Generation}, nil)
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("share of a replaced version answered %d", res.StatusCode)
+	}
+	waitFor(t, func() bool { return h.photo(t, "a.jpg").VersionID == "2" })
+	if link := h.share(t, "a.jpg"); !link.Active {
+		t.Fatal("the new version cannot be shared")
+	}
+}
+
+// A bucket without versioning is never asked about one.
+func TestUnversionedReuploadAsksNothing(t *testing.T) {
+	h := newShareHarness(t, map[string][]byte{"a.jpg": tinyJPEG(32, 24)})
+	link := h.share(t, "a.jpg")
+	h.fake.upload("a.jpg", "", time.Unix(1700007200, 0))
+	start := len(h.fake.log())
+	h.sc.run(context.Background())
+	if n := h.fake.sent(start, "HEAD"); n != 0 {
+		t.Fatalf("%d metadata requests", n)
+	}
+	if res, _ := shareEntry(t, h.srv, nil, "GET", link.Path, nil, nil); res.StatusCode != http.StatusFound {
+		t.Fatalf("link to the same bytes answered %d", res.StatusCode)
+	}
+}

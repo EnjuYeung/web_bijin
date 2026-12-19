@@ -204,7 +204,7 @@ func (s *store) bindWallpaper(p photo, m madeWallpaper, d derivative) error {
 	}
 	defer tx.Rollback()
 	var matches int
-	err = tx.QueryRow("SELECT COUNT(*) FROM photos WHERE id=? AND rel_path=? AND source_version=? AND size=? AND "+visiblePhotos,
+	err = tx.QueryRow("SELECT COUNT(*) FROM photos WHERE id=? AND rel_path=? AND source_version=? AND size=? AND mime<>'image/gif' AND "+visiblePhotos,
 		p.ID, p.sourceKey(), p.SourceVersion, p.Size).Scan(&matches)
 	if err != nil {
 		return err
@@ -257,9 +257,15 @@ func (s *store) derivativeOwners(sha string, private bool) ([]photo, error) {
 	return photos, rows.Err()
 }
 
+// unusedObject matches files no photo has used since the given time.
+const unusedObject = "unreferenced_at<=? AND NOT EXISTS (SELECT 1 FROM variants v WHERE v.sha256=objects.sha256)"
+
+// collect deletes every file unused for the retention period, or only counts
+// them. The list is taken once for a fixed time, so a run covers the whole
+// backlog and ends however long it takes.
 func (c *derivativeFiles) collect(ctx context.Context, s *store, now time.Time, dryRun bool) (int, error) {
 	cutoff := now.Add(-derivativeRetention).Unix()
-	rows, err := s.db.QueryContext(ctx, "SELECT sha256 FROM objects WHERE unreferenced_at <= ? ORDER BY unreferenced_at LIMIT 512", cutoff)
+	rows, err := s.db.QueryContext(ctx, "SELECT sha256 FROM objects WHERE "+unusedObject+" ORDER BY unreferenced_at", cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -285,33 +291,38 @@ func (c *derivativeFiles) collect(ctx context.Context, s *store, now time.Time, 
 		if !wallSHA.MatchString(sha) {
 			return removed, errors.New("invalid digest in object index")
 		}
-		unlock := c.lock(sha)
 		if dryRun {
-			var n int
-			err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM objects o WHERE sha256=? AND unreferenced_at<=? "+
-				"AND NOT EXISTS (SELECT 1 FROM variants WHERE sha256=o.sha256)", sha, cutoff).Scan(&n)
-			removed += n
-		} else {
-			var res sql.Result
-			res, err = s.db.ExecContext(ctx, "DELETE FROM objects WHERE sha256=? AND unreferenced_at<=? "+
-				"AND NOT EXISTS (SELECT 1 FROM variants WHERE sha256=?)", sha, cutoff, sha)
-			if err == nil {
-				n, _ := res.RowsAffected()
-				if n > 0 {
-					if err = os.Remove(c.path(sha)); errors.Is(err, os.ErrNotExist) {
-						err = nil
-					}
-					removed++
-				}
-			}
+			removed++
+			continue
 		}
-		unlock()
+		deleted, err := c.collectObject(ctx, s, sha, cutoff)
+		if deleted {
+			removed++
+		}
 		if err != nil {
 			return removed, fmt.Errorf("collect derivative: %w", err)
 		}
 	}
 	orphans, err := c.collectOrphans(ctx, s, now, dryRun)
 	return removed + orphans, err
+}
+
+// collectObject checks again under the publishers' lock: a photo may have
+// started using the file since the list was taken.
+func (c *derivativeFiles) collectObject(ctx context.Context, s *store, sha string, cutoff int64) (bool, error) {
+	unlock := c.lock(sha)
+	defer unlock()
+	res, err := s.db.ExecContext(ctx, "DELETE FROM objects WHERE sha256=? AND "+unusedObject, sha, cutoff)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); n == 0 {
+		return false, err
+	}
+	if err := os.Remove(c.path(sha)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true, err
+	}
+	return true, nil
 }
 
 func (c *derivativeFiles) collectOrphans(ctx context.Context, s *store, now time.Time, dryRun bool) (int, error) {
@@ -367,9 +378,6 @@ func (c *derivativeFiles) collectOrphans(ctx context.Context, s *store, now time
 			}
 			if collected {
 				removed++
-				if removed >= 512 {
-					return removed, nil
-				}
 			}
 		}
 	}

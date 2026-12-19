@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"os"
@@ -33,7 +34,7 @@ func TestCASSharedBytesKeepSeparatePublicAndPrivatePermissions(t *testing.T) {
 	var d derivative
 	if err := th.files.publish(data, 16, 12, func(object derivative) error {
 		d = object
-		id, err := st.savePhoto(original, &object)
+		id, err := st.savePhoto(original, "", &object)
 		original.ID = id
 		return err
 	}); err != nil {
@@ -71,7 +72,7 @@ func TestCASSharedBytesKeepSeparatePublicAndPrivatePermissions(t *testing.T) {
 		t.Fatalf("inside retention: %d %v", n, err)
 	}
 	if err := th.files.publish(data, 16, 12, func(object derivative) error {
-		_, err := st.savePhoto(original, &object)
+		_, err := st.savePhoto(original, "", &object)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -141,5 +142,83 @@ func TestCASReplacesDamagedBytesBeforeRebinding(t *testing.T) {
 	}
 	if names, err := filepath.Glob(filepath.Join(files.temporary, "*")); err != nil || len(names) != 0 {
 		t.Fatal("temporary derivative leaked", err)
+	}
+}
+
+// One run covers the whole backlog, and a dry run says what it would delete.
+func TestCASCollectsTheWholeBacklog(t *testing.T) {
+	st, _, th, sc := fixSetup(t)
+	ctx := context.Background()
+	sc.run(ctx)
+	p, _, _ := st.getBySourceKey("a.jpg")
+	used, err := st.currentThumb(p.ID, p.SourceVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	old, recent := now.Add(-derivativeRetention-time.Hour), now.Add(-derivativeRetention+time.Hour)
+	const indexed, orphans = 1100, 700
+	plant := func(i int, at time.Time) {
+		t.Helper()
+		path := th.files.path(fmt.Sprintf("%064x", i))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte{1}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range indexed + 1 {
+		at := old
+		if i == indexed {
+			at = recent
+		}
+		plant(i, at)
+		if _, err := tx.Exec("INSERT INTO objects VALUES (?,'image/webp',10,10,1,1,?)", fmt.Sprintf("%064x", i), at.Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A photo still uses this one, whatever its own mark says.
+	if _, err := tx.Exec("UPDATE objects SET unreferenced_at=1 WHERE sha256=?", used.sha); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range orphans {
+		plant(1<<20+i, old)
+	}
+	// Files nothing has recorded are noted first and deleted a retention period
+	// after that.
+	if n, err := th.files.collect(ctx, st, old, false); err != nil || n != 0 {
+		t.Fatalf("noting orphans deleted %d files, %v", n, err)
+	}
+	plant(1<<21, now)
+	for _, dryRun := range []bool{true, true, false} {
+		if n, err := th.files.collect(ctx, st, now, dryRun); err != nil || n != indexed+orphans {
+			t.Fatalf("dry run %v: %d of %d files, %v", dryRun, n, indexed+orphans, err)
+		}
+	}
+	if n, err := th.files.collect(ctx, st, now, false); err != nil || n != 0 {
+		t.Fatalf("second run found %d more, %v", n, err)
+	}
+	var left int
+	if err := st.db.QueryRow("SELECT COUNT(*) FROM objects").Scan(&left); err != nil || left != 2 {
+		t.Fatalf("%d objects left, %v", left, err)
+	}
+	if !th.files.ready(used) {
+		t.Fatal("a thumbnail in use was deleted")
+	}
+	for _, i := range []int{indexed, 1 << 21} {
+		if _, err := os.Stat(th.files.path(fmt.Sprintf("%064x", i))); err != nil {
+			t.Fatalf("a file inside the retention period is gone: %v", err)
+		}
 	}
 }

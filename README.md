@@ -31,7 +31,7 @@ xhosts 的 `jan` 使用 `deploy/rustfs-bijin-cors.conf` 和 `deploy/rustfs-bijin
 
 | 命令 | 用途 |
 |---|---|
-| `docker compose run --rm --no-deps bijin gc-images-dry-run` | 只列出现在可以清理的数量，不删除 |
+| `docker compose run --rm --no-deps bijin gc-images-dry-run` | 只列出现在可以清理的总数，不删除；真正清理时一次删完这些 |
 | `docker compose run --rm --no-deps bijin migrate-images` | 把 2026-12-19 以前旧格式数据里的壁纸导入现在的目录，可重复执行 |
 | `docker compose run --rm --no-deps bijin export-legacy-images` | 退回 2026-12-19 以前的版本前，按最新数据导出旧格式。不要直接恢复旧数据库，否则已停止的分享会重新生效 |
 
@@ -67,6 +67,7 @@ sh scripts/two-step.sh off
 - Secret Key 只保存在服务器的数据库里，网页之后不会再显示；编辑时留空表示不修改。
 - 某个存储暂时连不上时，它已有的照片会保留，设置页显示原因，其他存储照常更新。删除存储只会把它的照片移出图库，不会删除存储里的原图。
 - 点击大图后，浏览器使用有效期为 24 小时的签名地址从对象存储读取原图。「浏览器访问地址」填浏览器能打开的存储地址；Endpoint 填的是服务器内网地址时必须填写。只浏览时，账号需要列举和读取权限；使用下文 GUI 上传时，同一个账号还需要目标范围的 `s3:PutObject` 权限。签名地址里能看到 Access Key ID，看不到 Secret。
+- 保存时会检查存储的跨域（CORS）配置，不合要求就不保存。分享的原图要能在其他网站显示，所以 GET 和 HEAD 需要允许任何来源（`*`），允许请求头 `Range`、`If-None-Match`，并公开响应头 `ETag`、`Content-Range`；PUT 只需允许相册自己的网址。
 
 生产环境使用 xhosts 的 `jan` 桶。Endpoint 和浏览器访问地址均为 `https://uks3.zedy.cc`，区域为 `us-east-1`，使用路径寻址。Bijin 账号的权限限于列举 `jan` 和读取、写入其中的对象。
 

@@ -27,11 +27,13 @@ type shareAPI struct {
 	owner   slots
 	// learnFormat reads the first bytes of an original indexed before formats
 	// were recorded; every other share only needs its metadata.
-	learnFormat func(context.Context, photo) (string, error)
+	learnFormat func(context.Context, photo, *s3PhotoSource, sourceObject) (string, error)
+	// resync indexes one photo again in the background.
+	resync func(id int64)
 }
 
 func newShareAPI(st *store, sources *sourceSet) *shareAPI {
-	return &shareAPI{store: st, sources: sources, public: make(slots, 8), owner: make(slots, 2)}
+	return &shareAPI{store: st, sources: sources, public: make(slots, 8), owner: make(slots, 2), resync: func(int64) {}}
 }
 
 type slots chan struct{}
@@ -152,10 +154,14 @@ func (a *shareAPI) checkOriginal(ctx context.Context, p photo, permit photoShare
 	if !a.sources.stillSource(p.sourceKey(), src) {
 		return nil, sourceObject{}, "", errSourceUnconfirmed
 	}
-	if object.Version != p.SourceVersion || object.Size != p.Size || object.Size <= 0 ||
-		(permit.Token != "" && (permit.SourceVersion != object.Version || permit.Size != object.Size ||
-			(permit.VersionID != "" && permit.VersionID != object.VersionID))) ||
-		(p.VersionID != "" && p.VersionID != object.VersionID) {
+	if object.Version != p.SourceVersion || object.Size != p.Size || (p.VersionID != "" && p.VersionID != object.VersionID) {
+		// The index is behind the storage. Without this, sharing would be
+		// refused until a notification or a scan notices.
+		a.resync(p.ID)
+		return nil, sourceObject{}, "", errSourceChanged
+	}
+	if object.Size <= 0 || (permit.Token != "" && (permit.SourceVersion != object.Version || permit.Size != object.Size ||
+		(permit.VersionID != "" && permit.VersionID != object.VersionID))) {
 		return nil, sourceObject{}, "", errSourceChanged
 	}
 	return src, object, scope, nil
@@ -179,7 +185,7 @@ func (a *shareAPI) prepare(ctx context.Context, p photo, current photoShare) (ph
 		return photoShare{}, err
 	}
 	defer release()
-	_, object, scope, err := a.checkOriginal(ctx, p, current)
+	src, object, scope, err := a.checkOriginal(ctx, p, current)
 	if err != nil {
 		return photoShare{}, err
 	}
@@ -188,7 +194,7 @@ func (a *shareAPI) prepare(ctx context.Context, p photo, current photoShare) (ph
 		mime = current.MIME
 	}
 	if mime == "" && a.learnFormat != nil {
-		if mime, err = a.learnFormat(ctx, p); err != nil {
+		if mime, err = a.learnFormat(ctx, p, src, object); err != nil {
 			return photoShare{}, err
 		}
 	}

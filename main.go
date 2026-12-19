@@ -60,8 +60,7 @@ func main() {
 		slog.Error("photo index must be migrated to S3 before startup", "local_photos", local, "err", err)
 		os.Exit(1)
 	}
-	var unmapped int
-	if err := st.db.QueryRow("SELECT COUNT(*) FROM photos WHERE (storage_id=0 OR object_key='') AND " + visiblePhotos).Scan(&unmapped); err != nil || unmapped != 0 {
+	if unmapped, err := st.unmappedPhotos(); err != nil || unmapped != 0 {
 		slog.Error("run migrate-images with the service stopped", "unmapped_photos", unmapped, "err", err)
 		os.Exit(1)
 	}

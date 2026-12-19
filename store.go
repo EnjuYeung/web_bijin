@@ -2,7 +2,6 @@ package main
 
 import (
 	"database/sql"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -152,6 +151,9 @@ DROP INDEX IF EXISTS photos_mtime;
 	if err := s.migrateDerivatives(); err != nil {
 		return err
 	}
+	if err := unbindGIFWallpapers(s.db); err != nil {
+		return err
+	}
 	if err := s.migrateShares(); err != nil {
 		return err
 	}
@@ -212,11 +214,11 @@ func (s *store) getBySourceKey(rel string) (photo, bool, error) {
 	return p, true, nil
 }
 
-func (s *store) upsert(p photo) (int64, error) {
-	return s.savePhoto(p, nil)
-}
-
-func (s *store) savePhoto(p photo, thumb *derivative) (int64, error) {
+// savePhoto commits the result of reading one source object. scope names the
+// storage it was read from (sourceSet.scope). When that storage was deleted or
+// pointed somewhere else meanwhile, nothing is saved: the scan that follows the
+// change indexes what the new place holds.
+func (s *store) savePhoto(p photo, scope string, thumb *derivative) (int64, error) {
 	key := p.sourceKey()
 	existing, _, err := s.getBySourceKey(key)
 	if err != nil {
@@ -227,18 +229,25 @@ func (s *store) savePhoto(p photo, thumb *derivative) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	if c, e := storageOfPhoto(tx, key); e == nil {
+	// Only the local adapter of the tests has photos without a storage; main
+	// refuses to start on such an index.
+	if keyOwner(key) != localSourceID {
+		c, err := storageOfPhoto(tx, key)
+		if err != nil {
+			return 0, err
+		}
+		if storageScope(c) != scope {
+			return 0, errSourceChanged
+		}
+		source, err := newS3PhotoSource(c)
+		if err != nil {
+			return 0, err
+		}
 		p.StorageID = c.ID
-		source, e := newS3PhotoSource(c)
-		if e != nil {
-			return 0, e
+		p.ObjectKey, err = source.objectKey(strings.TrimPrefix(key, storageKeyPrefix(c.ID)))
+		if err != nil {
+			return 0, err
 		}
-		p.ObjectKey, e = source.objectKey(strings.TrimPrefix(key, storageKeyPrefix(c.ID)))
-		if e != nil {
-			return 0, e
-		}
-	} else if !errors.Is(e, errSourceNotConfigured) {
-		return 0, e
 	}
 	var id int64
 	err = tx.QueryRow(`
@@ -271,6 +280,13 @@ RETURNING id`,
 		s.cache.albumRevision.Add(1)
 	}
 	return id, nil
+}
+
+// unmappedPhotos counts visible photos without a storage and object key. The
+// service does not start on them, since no original could be opened.
+func (s *store) unmappedPhotos() (n int, err error) {
+	err = s.db.QueryRow("SELECT COUNT(*) FROM photos WHERE (storage_id=0 OR object_key='') AND " + visiblePhotos).Scan(&n)
+	return n, err
 }
 
 func (s *store) maxID() (int64, error) {

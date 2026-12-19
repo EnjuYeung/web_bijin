@@ -154,8 +154,25 @@ func (m *memSource) Open(_ context.Context, rel string) (readSeekCloser, error) 
 	return fixReader{bytes.NewReader(data)}, nil
 }
 
+func testStorage(id int64) s3Config {
+	return s3Config{ID: id, Name: fmt.Sprintf("remote %d", id), Endpoint: "https://s3.invalid", Bucket: fmt.Sprintf("bucket-%d", id), AccessKey: "ak", SecretKey: "sk", Addressing: addressingPath}
+}
+
+// addTestStorages saves storages 1 to n in an index without any.
+func addTestStorages(t *testing.T, st *store, n int64) {
+	t.Helper()
+	for want := int64(1); want <= n; want++ {
+		c := testStorage(want)
+		c.ID = 0
+		if id, err := st.saveStorage(c); err != nil || id != want {
+			t.Fatalf("storage %d saved as %d: %v", want, id, err)
+		}
+	}
+}
+
 func remote(id int64, src photoSource) namedSource {
-	return namedSource{ID: storageSourceID(id), Name: fmt.Sprintf("remote %d", id), Prefix: storageKeyPrefix(id), Src: src}
+	c := testStorage(id)
+	return namedSource{ID: storageSourceID(id), Name: c.Name, Prefix: storageKeyPrefix(id), Src: src, config: c}
 }
 
 func multiSetup(t *testing.T) (*store, *sourceSet, *scanner, *memSource, *memSource, *memSource) {
@@ -165,6 +182,7 @@ func multiSetup(t *testing.T) (*store, *sourceSet, *scanner, *memSource, *memSou
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	addTestStorages(t, st, 2)
 	local := newMemSource(map[string][]byte{"旅行/a.jpg": fixtureJPEG(color.RGBA{10, 20, 30, 255})})
 	r1 := newMemSource(map[string][]byte{"旅行/a.jpg": fixtureJPEG(color.RGBA{90, 20, 30, 255}), "r1.jpg": fixtureJPEG(color.RGBA{1, 2, 3, 255})})
 	r2 := newMemSource(map[string][]byte{"旅行/a.jpg": fixtureJPEG(color.RGBA{10, 90, 30, 255}), "r2.jpg": fixtureJPEG(color.RGBA{3, 2, 1, 255})})
@@ -300,7 +318,7 @@ func TestRemovedStorageDropsItsPhotosAndThumbs(t *testing.T) {
 
 func TestLegacySingleS3RowsAreCleanedUp(t *testing.T) {
 	st, _, sc, _, _, _ := multiSetup(t)
-	if _, err := st.upsert(photo{SourceKey: ".bijin-source/s3/old.jpg", RelPath: "old.jpg", Width: 10, Height: 10, SourceVersion: "s3:x"}); err != nil {
+	if _, err := st.db.Exec("INSERT INTO photos (rel_path,display_path,size,mtime_unix,width,height,source_version) VALUES ('.bijin-source/s3/old.jpg','old.jpg',1,1,10,10,'s3:x')"); err != nil {
 		t.Fatal(err)
 	}
 	if err := sc.walk(context.Background()); err != nil {
@@ -362,6 +380,7 @@ func TestStoreKeepsRowsWithSameDisplayPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	addTestStorages(t, st, 2)
 	for _, p := range []photo{
 		{SourceKey: "旅行/a.jpg", RelPath: "旅行/a.jpg", Width: 100, Height: 80, SourceVersion: "local:v1"},
 		{SourceKey: storageKeyPrefix(1) + "旅行/a.jpg", RelPath: "旅行/a.jpg", Width: 100, Height: 80, SourceVersion: "s3:v1"},

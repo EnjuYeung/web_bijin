@@ -24,8 +24,10 @@ const (
 	shareTTL     = 5 * time.Minute
 )
 
+// originalKey identifies a reusable private address; mime is the type it
+// promises, which signOriginal fills in.
 type originalKey struct {
-	rel, version, versionID, method string
+	rel, version, versionID, method, mime string
 }
 
 type presignedLink struct {
@@ -102,14 +104,18 @@ func (s *s3PhotoSource) signOriginal(ctx context.Context, object originalKey, mi
 	if object.versionID != "" {
 		params.Set("versionId", object.versionID)
 	}
-	if imageExtension(mime) == "" {
+	// Until the real format is recorded the file name is only a guess, so
+	// neither the browser nor this process keeps the address.
+	guessed := imageExtension(mime) == ""
+	if guessed {
 		mime = mimeForImageName(object.rel)
 	}
 	if mime != "" {
 		params.Set("response-content-type", mime)
 	}
+	object.mime = mime
 
-	if policy == sharedOriginal {
+	if policy == sharedOriginal || guessed {
 		u, err := presigner.Presign(ctx, object.method, s.cfg.Bucket, key, ttl, params)
 		if err != nil {
 			return "", err

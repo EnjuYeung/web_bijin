@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -327,5 +328,33 @@ func TestLegacyExportRefusesAReplacedSharedOriginal(t *testing.T) {
 	}
 	if err := exportLegacyImages(context.Background(), h.st, h.thumbs); err == nil {
 		t.Fatal("export recorded a digest for bytes nobody shared")
+	}
+}
+
+// Old JPEG thumbnails have no recorded length. An empty one counts as missing
+// everywhere: it is never answered as an image and is made again.
+func TestEmptyLegacyThumbnailIsMadeAgain(t *testing.T) {
+	h, _, _, _ := legacyFixture(t)
+	a, b := h.photo(t, "a.jpg"), h.photo(t, "b.jpg")
+	for _, p := range []photo{a, b} {
+		if err := os.Truncate(h.thumbs.path(p), 0); err != nil {
+			t.Fatal(err)
+		}
+		if ready, err := h.thumbs.thumbReady(p); err != nil || ready {
+			t.Fatalf("empty thumbnail is ready: %v", err)
+		}
+		if f, _, err := h.thumbs.open(p); err == nil || !errors.Is(err, errDerivativeUnavailable) {
+			f.Close()
+			t.Fatalf("empty thumbnail opened: %v", err)
+		}
+	}
+	address := func(p photo) string { return fmt.Sprintf("/thumb/%d?v=%s", p.ID, photoVersion(p)) }
+	if body := eventually(t, h, address(a)); len(body) == 0 || http.DetectContentType(body) != "image/webp" {
+		t.Fatalf("rebuilt thumbnail has %d bytes", len(body))
+	}
+	h.fake.setDown(true)
+	res, body := shareEntry(t, h.srv, h.cookie, "GET", address(b), nil, nil)
+	if res.StatusCode != http.StatusServiceUnavailable || res.Header.Get("Cache-Control") != "no-store" || len(body) == 0 {
+		t.Fatalf("with the storage down: %d, Cache-Control %q", res.StatusCode, res.Header.Get("Cache-Control"))
 	}
 }

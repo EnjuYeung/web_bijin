@@ -24,6 +24,47 @@ func queryStore(t *testing.T) *store {
 	return st
 }
 
+// upsert plants an index row as processing would leave it: read from the
+// storage that is in the settings now.
+func (s *store) upsert(p photo) (int64, error) {
+	scope := ""
+	if owner := keyOwner(p.sourceKey()); owner != localSourceID {
+		storages, err := s.listStorages()
+		if err != nil {
+			return 0, err
+		}
+		for _, c := range storages {
+			if storageSourceID(c.ID) == owner {
+				scope = storageScope(c)
+			}
+		}
+	}
+	return s.savePhoto(p, scope, nil)
+}
+
+// replaceWallpapers plants wallpapers of the old format.
+func (s *store) replaceWallpapers(photoID int64, list []wallpaper) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM wallpapers WHERE photo_id=?", photoID); err != nil {
+		return err
+	}
+	for _, v := range list {
+		v.PhotoID = photoID
+		if err := insertLegacyWallpaper(tx, v); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.cache.wallRevision.Add(1)
+	return nil
+}
+
 func queryPhoto(t *testing.T, st *store, path string, at int64) photo {
 	t.Helper()
 	p := photo{RelPath: path, Size: 5 << 20, MtimeUnix: at, Width: 600, Height: 400, SourceVersion: "v1"}
@@ -76,6 +117,7 @@ func TestQueryPagesPreserveLegacyOrder(t *testing.T) {
 func TestQueryVisibleScopeDetailsAndInvalidation(t *testing.T) {
 	st := queryStore(t)
 	a := queryPhoto(t, st, "same/a.jpg", 10)
+	addTestStorages(t, st, 1)
 	b := photo{SourceKey: storageKeyPrefix(1) + "same/a.jpg", RelPath: "same/a.jpg", Width: 600, Height: 400, Size: 20}
 	bID, err := st.upsert(b)
 	if err != nil {

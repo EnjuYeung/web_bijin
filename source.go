@@ -28,7 +28,10 @@ type sourceObject struct {
 	Version   string
 	ETag      string // source metadata for conditional S3 reads; not persisted
 	VersionID string
-	MIME      string
+	// Checked: read with HEAD, so an empty VersionID means there is none. A
+	// listing never carries version IDs.
+	Checked bool
+	MIME    string
 }
 
 type readSeekCloser interface {
@@ -158,6 +161,23 @@ func (s *sourceSet) resolve(key string) (photoSource, string, error) {
 		}
 	}
 	return nil, "", fmt.Errorf("%w: %s", errSourceNotConfigured, owner)
+}
+
+// scope names the storage that key is read from now; savePhoto compares it
+// with the saved settings. Local photos have none.
+func (s *sourceSet) scope(key string) (string, error) {
+	owner := keyOwner(key)
+	if owner == localSourceID {
+		return "", nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.remotes {
+		if r.ID == owner {
+			return storageScope(r.config), nil
+		}
+	}
+	return "", fmt.Errorf("%w: %s", errSourceNotConfigured, owner)
 }
 
 func (s *sourceSet) Open(ctx context.Context, key string) (readSeekCloser, error) {
@@ -401,6 +421,7 @@ func (s *s3PhotoSource) Stat(ctx context.Context, rel string) (sourceObject, err
 		return sourceObject{}, s.confirmMissing(ctx, client, key, err)
 	}
 	object := s3Object(rel, info.ETag, info.Size, info.LastModified)
+	object.Checked = true
 	if info.VersionID != "null" {
 		object.VersionID = info.VersionID
 	}

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from email.utils import format_datetime
 from hashlib import md5
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from mimetypes import guess_type
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -16,7 +17,11 @@ buckets = {
         "cloud/portrait.jpg": (root / "tall.jpg").read_bytes(),
         "notes.txt": b"Not a photo",
     },
+    # Its cross-origin rule names the album only.
+    "album-only": {"wide.jpg": (root / "wide.jpg").read_bytes()},
 }
+# The Origin headers browsers sent for shared or private originals.
+origins = []
 upload_ids = {}
 modified = datetime(2026, 9, 1, tzinfo=timezone.utc)
 app_origin = "http://127.0.0.1:18092"
@@ -32,7 +37,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         origin = self.headers.get("Origin")
         method = self.headers.get("Access-Control-Request-Method") if self.command == "OPTIONS" else self.command
-        if method in ("GET", "HEAD"):
+        if method in ("GET", "HEAD") and (origin == app_origin or not self.path.startswith("/album-only/")):
             self.send_header("Access-Control-Allow-Origin", "*")
         elif origin == app_origin:
             self.send_header("Access-Control-Allow-Origin", origin)
@@ -81,7 +86,11 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
+        if self.path == "/origins":
+            return self.send(200, json.dumps(origins).encode(), "application/json")
         bucket, key, query = self.object_request()
+        if key and "X-Amz-Signature" in query:
+            origins.append(self.headers.get("Origin"))
         objects = buckets.get(bucket)
         presigned = query.get("X-Amz-Credential", [""])[0].startswith("test-ak/")
         if "Credential=test-ak/" not in self.headers.get("Authorization", "") and not presigned:

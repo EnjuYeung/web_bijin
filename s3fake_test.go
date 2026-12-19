@@ -29,7 +29,9 @@ type fakeS3 struct {
 	mu          sync.Mutex
 	objects     map[string][]byte
 	uploadIDs   map[string]string
-	mislabel    map[string]string // Content-Type by key, when it does not fit the bytes
+	mislabel    map[string]string    // Content-Type by key, when it does not fit the bytes
+	versions    map[string]string    // version ID by key, for a versioned bucket
+	uploaded    map[string]time.Time // upload time by key, when not the usual one
 	down        bool
 	delay       time.Duration // added to every object GET
 	requests    []string
@@ -38,7 +40,8 @@ type fakeS3 struct {
 }
 
 func newFakeS3(t *testing.T, bucket string) *fakeS3 {
-	f := &fakeS3{t: t, bucket: bucket, accessKey: "test-ak", location: "us-east-1", objects: map[string][]byte{}, uploadIDs: map[string]string{}}
+	f := &fakeS3{t: t, bucket: bucket, accessKey: "test-ak", location: "us-east-1", objects: map[string][]byte{}, uploadIDs: map[string]string{},
+		versions: map[string]string{}, uploaded: map[string]time.Time{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -54,6 +57,33 @@ func (f *fakeS3) del(key string) {
 	f.mu.Lock()
 	delete(f.objects, key)
 	f.mu.Unlock()
+}
+
+// upload gives key a new version and upload time; its bytes stay the same.
+func (f *fakeS3) upload(key, version string, at time.Time) {
+	f.mu.Lock()
+	f.versions[key], f.uploaded[key] = version, at
+	f.mu.Unlock()
+}
+
+func (f *fakeS3) uploadedAt(key string) time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if at, ok := f.uploaded[key]; ok {
+		return at.UTC()
+	}
+	return time.Unix(1700000000, 0).UTC()
+}
+
+// sent counts requests for an object by method since the log had n entries.
+func (f *fakeS3) sent(n int, method string) (count int) {
+	for _, line := range f.log()[n:] {
+		path, _, _ := strings.Cut(line, "?")
+		if verb, object, _ := strings.Cut(path, " "); verb == method && strings.Trim(strings.TrimPrefix(object, "/"+f.bucket), "/") != "" {
+			count++
+		}
+	}
+	return count
 }
 
 func (f *fakeS3) setDown(down bool) {
@@ -136,7 +166,7 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	lastModified := time.Unix(1700000000, 0).UTC()
+	lastModified := f.uploadedAt(key)
 	switch {
 	case key != "" && r.Method == http.MethodPut:
 		body, err := io.ReadAll(r.Body)
@@ -176,7 +206,7 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return err
 				}
-				list.Contents = append(list.Contents, fakeObject{Key: filepath.ToSlash(rel), LastModified: lastModified.Format(time.RFC3339),
+				list.Contents = append(list.Contents, fakeObject{Key: filepath.ToSlash(rel), LastModified: f.uploadedAt(filepath.ToSlash(rel)).Format(time.RFC3339),
 					ETag: fmt.Sprintf("%q", fmt.Sprintf("%x", md5.Sum(data))), Size: len(data)})
 				return nil
 			})
@@ -214,6 +244,7 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		uploadID := f.uploadIDs[key]
 		beforeServe := f.beforeServe
 		label := f.mislabel[key]
+		version := f.versions[key]
 		f.mu.Unlock()
 		if f.diskRoot != "" {
 			var err error
@@ -232,11 +263,15 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("ETag", fmt.Sprintf(`"%x"`, md5.Sum(data)))
 		w.Header().Set("Last-Modified", lastModified.Format(http.TimeFormat))
+		if version != "" {
+			w.Header().Set("X-Amz-Version-Id", version)
+		}
 		if label == "" {
 			label = http.DetectContentType(data)
 		}
 		w.Header().Set("Content-Type", label)
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Expose-Headers", "ETag, Content-Range, Accept-Ranges")
 		w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 		for _, header := range []string{"Content-Type", "Cache-Control", "Content-Disposition"} {
 			if value := q.Get("response-" + strings.ToLower(header)); value != "" {

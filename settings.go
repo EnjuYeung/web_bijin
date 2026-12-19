@@ -133,7 +133,9 @@ func (a *settingsAPI) save(w http.ResponseWriter, r *http.Request, c s3Config, c
 		if e == nil {
 			e = src.checkBrowserAccess(r.Context(), r.Header.Get("Origin"))
 		}
-		if e != nil {
+		if errors.Is(e, errOutsideAccess) {
+			err = invalid("其他网站打不开分享的原图：请让存储的跨域配置允许任何来源的 GET 和 HEAD，并公开 ETag 和 Content-Range 响应头")
+		} else if e != nil {
 			err = invalid("浏览器无法直连对象存储，请核对公开地址、Region 和跨域配置")
 		}
 	}

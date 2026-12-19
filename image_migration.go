@@ -27,7 +27,7 @@ func (s *store) legacyWallpapers() ([]legacyWallpaper, error) {
 	rows, err := s.db.Query("SELECT w.photo_id,w.profile,w.source_version,w.orientation,w.width,w.height,w.bytes,w.sha256,w.color,w.file," +
 		"p.id,p.rel_path,p.display_path,p.size,p.mtime_unix,p.width,p.height,p.source_version FROM wallpapers w " +
 		"JOIN photos p ON p.id=w.photo_id AND p.source_version=w.source_version " +
-		"WHERE p.broken=0 AND p.width>0 AND p.height>0 AND NOT EXISTS (SELECT 1 FROM variants v WHERE v.photo_id=w.photo_id AND v.profile=w.profile AND v.source_version=p.source_version) ORDER BY w.photo_id,w.profile")
+		"WHERE p.broken=0 AND p.width>0 AND p.height>0 AND p.mime<>'image/gif' AND NOT EXISTS (SELECT 1 FROM variants v WHERE v.photo_id=w.photo_id AND v.profile=w.profile AND v.source_version=p.source_version) ORDER BY w.photo_id,w.profile")
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +228,9 @@ func (s *store) backfillImageSources(ctx context.Context) (int, error) {
 		"WHERE mime='' AND EXISTS (SELECT 1 FROM photo_shares sh WHERE sh.photo_id=photos.id AND sh.source_key=photos.rel_path " +
 		"AND sh.source_version=photos.source_version AND sh.size=photos.size AND sh.mime IN ('image/jpeg','image/png','image/webp','image/gif'))")
 	if err != nil {
+		return 0, err
+	}
+	if err := unbindGIFWallpapers(tx); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {

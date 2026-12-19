@@ -1,5 +1,10 @@
 package main
 
+import (
+	"context"
+	"database/sql"
+)
+
 func (s *store) migrateWallpapers() error {
 	_, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS wallpapers (
@@ -20,7 +25,8 @@ CREATE INDEX IF NOT EXISTS wallpapers_sha256 ON wallpapers(sha256);
 	return err
 }
 
-// wallCurrent keeps wallpapers of removed, broken or changed photos out.
+// wallCurrent keeps wallpapers of removed, broken or changed photos out, and
+// those of GIFs, whose name may say otherwise.
 const wallRows = `(
  SELECT v.photo_id,v.profile,v.source_version,v.orientation,o.width,o.height,o.bytes,v.sha256,v.color,'' AS file
  FROM variants v JOIN objects o USING (sha256) WHERE v.profile IN ('desktop-3840','mobile-1440')
@@ -30,7 +36,53 @@ const wallRows = `(
 )`
 
 const wallCurrent = ` FROM ` + wallRows + ` w JOIN photos p ON p.id = w.photo_id
- WHERE p.broken = 0 AND p.width > 0 AND p.height > 0 AND w.source_version = p.source_version`
+ WHERE p.broken = 0 AND p.width > 0 AND p.height > 0 AND w.source_version = p.source_version AND p.mime <> 'image/gif'`
+
+// unbindGIFWallpapers removes the wallpapers of photos found to be GIFs from
+// both tables; their thumbnails stay. Photos indexed before formats were
+// recorded got wallpapers by file name.
+func unbindGIFWallpapers(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}) error {
+	for _, table := range []string{"variants", "wallpapers"} {
+		if _, err := db.Exec("DELETE FROM " + table + " WHERE profile<>'" + thumbProfile + "' AND photo_id IN (SELECT id FROM photos WHERE mime='image/gif')"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordFormat keeps the format read from a photo's own bytes. A GIF loses the
+// wallpapers made for its file name in the same transaction.
+func (s *store) recordFormat(ctx context.Context, p photo, mime string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec("UPDATE photos SET mime=? WHERE id=? AND rel_path=? AND source_version=? AND size=? AND mime='' AND broken=0",
+		mime, p.ID, p.sourceKey(), p.SourceVersion, p.Size)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err // replaced, removed or recorded meanwhile
+	}
+	if mime == "image/gif" {
+		if err := unbindGIFWallpapers(tx); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	learned := p
+	learned.MIME = mime
+	if learned.wantsWallpaper() != p.wantsWallpaper() {
+		s.cache.wallRevision.Add(1)
+	}
+	return nil
+}
 
 func (s *store) wallpaperByHash(sha string) (v wallpaper, err error) {
 	err = s.db.QueryRow(`SELECT w.photo_id,w.profile,w.source_version,w.sha256,w.file,w.bytes,w.width,w.height`+
@@ -56,28 +108,6 @@ func (s *store) wallpapersOf(photoID int64) ([]wallpaper, error) {
 		out = append(out, v)
 	}
 	return out, rows.Err()
-}
-
-func (s *store) replaceWallpapers(photoID int64, list []wallpaper) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM wallpapers WHERE photo_id = ?`, photoID); err != nil {
-		return err
-	}
-	for _, v := range list {
-		if _, err := tx.Exec(`INSERT INTO wallpapers (photo_id, profile, source_version, orientation, width, height, bytes, sha256, color, file)
-		  VALUES (?,?,?,?,?,?,?,?,?,?)`, photoID, v.Profile, v.SourceVersion, v.Orientation, v.Width, v.Height, v.Bytes, v.SHA256, v.Color, v.File); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.cache.wallRevision.Add(1)
-	return nil
 }
 
 func (s *store) deleteWallpapers(photoID int64) error {
@@ -111,17 +141,17 @@ func (s *store) loadWallpaperStats() (wallStats, error) {
 		return st, err
 	}
 	defer tx.Rollback()
-	photos, err := tx.Query("SELECT display_path FROM photos WHERE " + visiblePhotos)
+	photos, err := tx.Query("SELECT display_path, mime FROM photos WHERE " + visiblePhotos)
 	if err != nil {
 		return st, err
 	}
 	for photos.Next() {
-		var path string
-		if err := photos.Scan(&path); err != nil {
+		var p photo
+		if err := photos.Scan(&p.RelPath, &p.MIME); err != nil {
 			photos.Close()
 			return st, err
 		}
-		if wantsWallpaper(path) {
+		if p.wantsWallpaper() {
 			st.Photos++
 		}
 	}

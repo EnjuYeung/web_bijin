@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -379,5 +380,91 @@ func TestPhotoProcessingUnchangedListingNeedsNoObjectRequests(t *testing.T) {
 		if strings.Contains(request, "/jan/a.jpg") {
 			t.Fatalf("unchanged scan made an object request: %s", request)
 		}
+	}
+}
+
+// The settings may change after an original was read and before its result is
+// saved. Nothing of the old place may stay: a photo without a storage would
+// keep the service from starting.
+func TestStorageChangedWhileAPhotoIsPublished(t *testing.T) {
+	for name, change := range map[string]func(*store, s3Config) error{
+		"deleted": func(st *store, c s3Config) error { return st.deleteStorage(c.ID) },
+		"moved": func(st *store, c s3Config) error {
+			c.Bucket = "elsewhere"
+			_, err := st.saveStorage(c)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, st, th, sc := s3Harness(t, 1, nil)
+			f.put("a.jpg", tinyJPEG(320, 240))
+			cfg := f.config()
+			var once sync.Once
+			changed := errors.New("not reached")
+			f.mu.Lock()
+			// The settings are saved but this process has not reloaded them yet,
+			// the moment no check before the transaction can see.
+			f.beforeServe = func(r *http.Request) {
+				if r.Method == http.MethodGet {
+					once.Do(func() { changed = change(st, cfg) })
+				}
+			}
+			f.mu.Unlock()
+			sc.run(context.Background())
+			sc.photos.later.Wait()
+			if changed != nil {
+				t.Fatal(changed)
+			}
+			var photos int
+			if err := st.db.QueryRow("SELECT COUNT(*) FROM photos WHERE " + visiblePhotos).Scan(&photos); err != nil || photos != 0 {
+				t.Fatalf("%d photos of the old place saved, %v", photos, err)
+			}
+			if n, err := st.unmappedPhotos(); err != nil || n != 0 {
+				t.Fatalf("%d photos without a storage, %v", n, err)
+			}
+			// What a restart would find.
+			copied := filepath.Join(t.TempDir(), "restart.db")
+			if _, err := st.db.Exec("VACUUM INTO ?", copied); err != nil {
+				t.Fatal(err)
+			}
+			again, err := openStore(copied)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer again.Close()
+			if n, err := again.unmappedPhotos(); err != nil || n != 0 {
+				t.Fatalf("restart finds %d photos without a storage, %v", n, err)
+			}
+			// The file written before the refusal is an ordinary orphan: noted by
+			// one cleanup, deleted by one a retention period later.
+			for at, want := range []int{0, 1} {
+				if n, err := th.files.collect(context.Background(), st, time.Now().Add(time.Duration(at)*25*time.Hour), false); err != nil || n != want {
+					t.Fatalf("cleanup %d took %d files, %v", at, n, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSavePhotoChecksWhereThePhotoWasRead(t *testing.T) {
+	st := queryStore(t)
+	addTestStorages(t, st, 1)
+	p := photo{SourceKey: storageKeyPrefix(1) + "a.jpg", RelPath: "a.jpg", Size: 9, Width: 3, Height: 2, SourceVersion: "v"}
+	for _, scope := range []string{"", storageScope(testStorage(2))} {
+		if _, err := st.savePhoto(p, scope, nil); !errors.Is(err, errSourceChanged) {
+			t.Fatalf("saved for another place: %v", err)
+		}
+	}
+	missing := p
+	missing.SourceKey = storageKeyPrefix(7) + "a.jpg"
+	if _, err := st.savePhoto(missing, storageScope(testStorage(7)), nil); !errors.Is(err, errSourceNotConfigured) {
+		t.Fatalf("saved without a storage: %v", err)
+	}
+	id, err := st.savePhoto(p, storageScope(testStorage(1)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := st.getByID(id); got.StorageID != 1 || got.ObjectKey != "a.jpg" {
+		t.Fatalf("mapped to storage %d key %q", got.StorageID, got.ObjectKey)
 	}
 }
