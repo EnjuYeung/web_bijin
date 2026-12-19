@@ -85,6 +85,50 @@ func TestLostWallpaperAnswersAtOnceAndIsRebuilt(t *testing.T) {
 	}
 }
 
+// The daily run deletes what a removed photo left behind once the retention
+// period is over, and nothing that another photo still uses.
+func TestDailyCleanupDeletesOnlyUnusedFiles(t *testing.T) {
+	h := newShareHarness(t, map[string][]byte{
+		"gone.jpg": gradientJPEG(1200, 700, color.RGBA{30, 60, 90, 255}),
+		"kept.jpg": gradientJPEG(900, 600, color.RGBA{200, 40, 10, 255}),
+	})
+	ctx := context.Background()
+	files := func(name string) []string {
+		t.Helper()
+		p := h.photo(t, name)
+		d, err := h.st.currentThumb(p.ID, p.SourceVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		walls, err := h.st.wallpapersOf(p.ID)
+		if err != nil || len(walls) != 1 {
+			t.Fatalf("%d wallpapers, %v", len(walls), err)
+		}
+		return []string{h.thumbs.files.path(d.sha), h.thumbs.files.path(walls[0].SHA256)}
+	}
+	check := func(when string, paths []string, want bool) {
+		t.Helper()
+		for _, path := range paths {
+			if _, err := os.Stat(path); (err == nil) != want {
+				t.Fatalf("%s: file present should be %v: %v", when, want, err)
+			}
+		}
+	}
+	gone, kept := files("gone.jpg"), files("kept.jpg")
+	if err := h.st.deleteByID(h.photo(t, "gone.jpg").ID); err != nil {
+		t.Fatal(err)
+	}
+	before := service.snapshot().Collected
+	h.sc.photos.cleanDerivatives(ctx, time.Now().Add(23*time.Hour))
+	check("inside the retention period", gone, true)
+	h.sc.photos.cleanDerivatives(ctx, time.Now().Add(25*time.Hour))
+	check("after the retention period", gone, false)
+	check("still in use", kept, true)
+	if n := service.snapshot().Collected - before; n != 2 {
+		t.Fatalf("counted %d deleted files, want 2", n)
+	}
+}
+
 // Same-length damage passes the cheap check on each request; the daily audit
 // compares the bytes, takes the file away from its address and rebuilds it.
 func TestAuditReplacesDamagedFiles(t *testing.T) {
@@ -106,13 +150,7 @@ func TestAuditReplacesDamagedFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		day := time.Unix(shard*86400, 0)
-		if err := h.sc.photos.auditDerivatives(ctx, day, true); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, damaged) {
-			t.Fatalf("dry run changed the file: %v", err)
-		}
-		if err := h.sc.photos.auditDerivatives(ctx, day, false); err != nil {
+		if err := h.sc.photos.auditDerivatives(ctx, day); err != nil {
 			t.Fatal(err)
 		}
 		deadline := time.Now().Add(time.Minute)

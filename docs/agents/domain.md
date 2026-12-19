@@ -7,13 +7,11 @@ This repo is **single-context**: one glossary and one decision log, both at the 
 ## Before exploring, read these
 
 - **`CONTEXT.md`** at the repo root: the domain glossary.
-- **`DECISIONS.md`** at the repo root: this repo's decision log, used *instead of* `docs/adr/`. Read the sections that touch the area you're about to work in. Later sections can supersede earlier ones (marked 「历史决策」 or 「被替代」); the latest one wins.
-
-If `CONTEXT.md` doesn't exist, **proceed silently**. Don't flag its absence; don't suggest creating it upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates it lazily when terms actually get resolved.
+- **`DECISIONS.md`** at the repo root: this repo's decision log, used *instead of* `docs/adr/`. Read the sections that touch the area you're about to work in. It holds only decisions that still apply; replaced ones are in the Git history.
 
 ## Recording decisions
 
-Wherever a skill says "write an ADR" or "create `docs/adr/NNNN-*.md`", append a new section to the end of `DECISIONS.md` instead, headed `## YYYY-MM-DD HH:MM:SS CST：<title>` like the existing entries, saying why A was chosen over B. Never create `docs/adr/`: `AGENTS.md` makes `DECISIONS.md` the single decision log. When a new decision replaces an older one, note the replacement on the older section, as existing entries do.
+Wherever a skill says "write an ADR" or "create `docs/adr/NNNN-*.md`", append a new section to the end of `DECISIONS.md` instead, headed `## YYYY-MM-DD HH:MM:SS CST：<title>` like the existing entries, saying why A was chosen over B. Never create `docs/adr/`: `AGENTS.md` makes `DECISIONS.md` the single decision log. When a new decision replaces an older one, remove or rewrite the older section.
 
 Write `CONTEXT.md` and `DECISIONS.md` in Chinese, matching the other project docs.
 
@@ -21,7 +19,7 @@ Write `CONTEXT.md` and `DECISIONS.md` in Chinese, matching the other project doc
 
 ```
 /
-├── CONTEXT.md       ← glossary (created lazily)
+├── CONTEXT.md       ← glossary
 ├── DECISIONS.md     ← decision log (replaces docs/adr/)
 ├── *.go
 └── frontend/

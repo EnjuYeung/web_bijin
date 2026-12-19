@@ -12,17 +12,20 @@
 6. `sharing.go`、`share_store.go`、`batch_sharing.go`、`batch_store.go`：了解原图分享与按相册批量分享。
 7. `frontend/components/album-app.tsx`、`frontend/components/photo-gallery.tsx`、`frontend/app/globals.css`：了解浏览器界面。
 
-## 图片服务 v1.0
+## 图片服务
 
 | 文件 | 职责 |
 |---|---|
 | `original_access.go`、`storage_browser.go` | S3 签名的有效期与缓存、两类授权、来源身份和直连验证 |
-| `cas.go`、`derivative_http.go`、`derivative_gc.go` | 按摘要发表成品、短事务引用、按用途访问、缺图恢复和每日回收 |
+| `cas.go`、`derivative_http.go`、`derivative_gc.go` | 按摘要发表成品、短事务引用、按用途访问、缺图恢复和每日自动清理 |
 | `image_migration.go`、`image_rollback.go` | 核对现有索引与文件，导入旧壁纸，按最新 SQLite 数据导出旧格式 |
 | `legacy_original.go` | 旧库照片缺少格式时，按预期版本读取原图前 512 字节认出真实格式并补录：分享或修缺图时当场补一张，其余由启动后的后台任务补完 |
 | `service_stats.go` | 进程启动以来的服务统计：各图片入口的状态码、签名失败、访客与入库两类存储请求、缺图、回收和生成名额占用；扫描后记一行 `service totals` 日志，也供设置接口读取 |
-| `deploy/` | RustFS 的 Bijin 对象跨域配置、分享路由的脱敏反代配置 |
-| `frontend/components/photo-thumbnail.tsx` | 瀑布流和相册封面的缩略图占位及 URL 刷新 |
+| `deploy/rustfs-bijin-cors.conf`、`deploy/rustfs-bijin-location.conf` | xhosts 的 Nginx：`jan` 对象路由的跨域规则与脱敏日志 |
+| `deploy/bijin-share-proxy.conf` | 1Panel 的 OpenResty：分享路由的脱敏反代配置 |
+| `image_limits.go` | 各格式的像素上限与高像素 JPEG 独占名额的判断 |
+| `photo_recovery.go` | 启动时按清单重试同一版本曾被拒绝的照片 |
+| `frontend/components/photo-thumbnail.tsx`、`frontend/components/gallery-skeleton.tsx` | 瀑布流和相册封面的缩略图占位及 URL 刷新，读取中的占位块 |
 | `frontend/tests/seed_s3.py`、`s3_fixture.py` | 给 Playwright 创建隔离的 S3 图库 |
 
 ## Go 后端
@@ -96,6 +99,7 @@
 | `frontend/lib/upload.ts` | 非递归文件选择 / 拖入读取，XHR 进度、取消，取消等待。 |
 | `frontend/components/login.tsx` | 登录表单（开启两步验证时显示动态码框）、错误与锁定提示、退出后的「已退出登录」提示并通知其他标签页、安全返回地址。 |
 | `frontend/components/ui/` | 官方 shadcn/ui Base UI 组件；统一语义颜色、按钮状态、表单与对话框。 |
+| `frontend/lib/utils.ts`、`frontend/postcss.config.mjs` | 合并样式类名的小工具；Tailwind 的 PostCSS 配置。 |
 | `frontend/lib/api.ts`、`frontend/lib/preferences.ts` | 现有 Go API 的类型与请求（成功但内容读不出时按结果未知报错，不当作空数据）、格式化、主题与桌面侧栏偏好、窄屏菜单状态。 |
 | `frontend/app/globals.css` | 令牌到 Tailwind / shadcn 的映射、各页面布局、响应式与减少动态规则。 |
 | `tokens.css` | 主图库与登录页共享的颜色、字体、间距、动效、圆角和侧栏尺寸；在构建时合并进静态 CSS。 |
@@ -108,8 +112,8 @@
 |---|---|
 | `album_test.go` | 测试文件夹相册的分组、命名、封面、添加日期和过滤。 |
 | `sharing_test.go` | 原图分享：四种格式的真实字节与两跳跳转、生命周期、并发、临时故障、元数据不变与核对中换图、分页及门禁、访客不占站长的名额。 |
-| `cas_test.go` | 成品目录：共用字节时公开与私有权限分开、失败的发表只留受保护孤儿、损坏文件先修复再引用、24 小时保留与回收。 |
-| `derivative_repair_test.go` | 缺图恢复：缩略图与壁纸丢失后按同一地址重建、每日核对发现同长度损坏、修复队列有上限且同图只做一次。 |
+| `cas_test.go` | 成品目录：共用字节时公开与私有权限分开、失败的发表只留受保护孤儿、损坏文件先修复再引用、24 小时保留与清理。 |
+| `derivative_repair_test.go` | 缺图恢复：缩略图与壁纸丢失后按同一地址重建、每日清理只删没人用的文件、每日核对发现同长度损坏、修复队列有上限且同图只做一次。 |
 | `image_migration_test.go` | 旧版数据目录的原地迁移（可重跑、不访问存储、旧地址不变）、损坏文件使迁移停止、分享代次不变，以及回滚导出后停止的分享仍停止。 |
 | `legacy_original_test.go` | 真实格式补录（含扩展名与内容不符）、只读文件头、存储故障后再试、换图后不误记，重新分享已换的原图会结束旧链接，数据目录只允许一个进程。 |
 | `service_stats_test.go` | 服务统计：访客一次只记一次 HEAD 且不读原图，入库读取单独计数，设置接口返回。 |
@@ -117,10 +121,10 @@
 | `photo_lead_test.go` | `first` 让大图地址的照片领先第一页：只在同一相册 / 已分享范围内、已在本页的移到最前不重复、不存在时不改动。 |
 | `batch_sharing_test.go` | 批量分享：真实 HTTP、来源、SQLite、并发交错、旧执行轮次、重启中断与原图字节。 |
 | `frontend/tests/sharing.spec.ts` | Chromium / WebKit 的真实复制、外站引用、手动复制、回答丢失、「只看已分享」与手机布局。 |
-| `frontend/tests/review-fixes.spec.ts` | 2026-12-12 评审修复的浏览器回归：等待下一页时后退或点上一张不跳图、大图地址一次请求显示且找不到时立即提示、批量失败原因「显示更多」。 |
+| `frontend/tests/review-fixes.spec.ts` | 浏览与批量分享的边界回归：等待下一页时后退或点上一张不跳图、大图地址一次请求显示且找不到时立即提示、批量失败原因「显示更多」。 |
 | `frontend/tests/batch-sharing.spec.ts` | Chromium / WebKit 的批量操作、复制、恢复、筛选、确认弹窗内显示被拒绝的原因、任务处理中「只看已分享」不重读而结束时只读一次、「管理分享」默认收起与收起清理、照片页没有「管理分享」、封面分享标记与分享状态筛选、已结束结果只在发起页自动显示及手机布局。 |
 | `recognizer_test.go` | 识别服务：配置校验与门禁、Key 只写不读 / 同服务沿用 / 换服务重填、假 OpenAI 格式服务上的请求内容（无 temperature、JSON Schema、推理强度）与逐条检查、去掉 JSON Schema 重试、各类失败与 50 秒期限、假 Claude 服务上的 Messages API 请求、测试不保存。 |
-| `organize_test.go` | 作者 / 模特（全部经 `applyOrganize` / `POST /api/organize`）：名字规范化、替换 / 顺序 / 清空 / 大小写复用、重开数据库后仍在、改名合并与删除、登录 / 同源 / JSON 门禁、第一版逐项写接口已删除、非法输入、失效记录与清理。 |
+| `organize_test.go` | 作者 / 模特（全部经 `applyOrganize` / `POST /api/organize`）：名字规范化、替换 / 顺序 / 清空 / 大小写复用、重开数据库后仍在、改名合并与删除、登录 / 同源 / JSON 门禁、非法输入、失效记录与清理。 |
 | `organize_receipts_test.go` | 回执与资料原子提交、失败回滚、并发重复请求、重启、丢失 HTTP 响应后核对、名字 / 同源 / 登录校验、容量 / 时间上限及旧编号不重做。 |
 | `frontend/tests/recognition.test.mjs` | 受控 adapter 验证识别建议 module：每 20 本一批、最多 100 本、顺序与进度、等待中的相册、单批失败、替换旧建议、丢弃字段、停止后忽略迟到回答；`npm run test:recognition`。 |
 | `frontend/tests/album-organizer.test.mjs` | 受控响应 adapter，通过 module 的 interface 验证连续选择、三类操作顺序、名单投影、临时名字、失败恢复、读取交错、Unicode 身份及离开后停止发送；`npm run test:organizer`。 |
@@ -160,6 +164,9 @@
 | `testdata/rustfs-event-*.json` | 从 RustFS 1.0 实际抓到的上传、删除、复制通知（身份信息已脱敏）。 |
 | `photo_processing_test.go` | 模块与 HTTP 验收：旧列举不回退版本；用通道控制读取和等待，验证更新、删除、取消与壁纸未完成时浏览；补图返回当前版本、条件清理、坏图/GIF/壁纸失败结果、未变扫描零逐图请求。 |
 | `review_fix_test.go` | 审查问题回归：失败恢复、坏图、缓存、并发、会话、S3 超时、EXIF、持久化和索引迁移。 |
+| `image_limits_test.go`、`photo_recovery_test.go`、`store_migration_test.go` | 像素上限与独占名额、按清单重试只认同一版本、旧照片表补列。 |
+| `local_source_test.go` | 测试用的本地目录照片来源，不编译进正式程序。 |
+| `frontend/tests/image-service.spec.ts` | 缩略图只在登录后可读，外站可读取带签名的分享原图。 |
 | `image_security_test.go` | 图片解码安全回归：TIFF 两种字节序的头部读取上限、非法 BMP 调色板的坏版本处理与正常替换、畸形图片上传拒绝且不保存原图。 |
 | `wallpaper_test.go` | 随机壁纸：规格与取整（用 Sharp 实际尺寸）、生成→接口读取→替换→删除的完整生命周期、参数与 204/400、随机均匀、补生成只读一次、壁纸失败不影响相册、上传通知、登录背景、只公开两个路径、设置统计、旧库迁移。 |
 
@@ -180,12 +187,10 @@
 |---|---|
 | `README.md` | 面向使用者的安装和操作说明。 |
 | `ARCHITECTURE.md` | 当前技术栈、架构、功能和接口说明。 |
-| `DECISIONS.md` | 记录重要技术和设计选择及其原因。 |
+| `DECISIONS.md` | 仍然有效的技术和设计选择及其原因；被替代的见 Git 历史。 |
 | `CONTEXT.md` | 术语表：账号、两步验证、动态码、保持登录、原图、壁纸、分享、识别等说法的统一叫法。 |
-| `CODE_REVIEW.md` | 最近一次代码审查的问题清单与修复跟进；更早的审查见 Git 历史。 |
 | `TESTING.md`、`TEST_REPORT.md` | 测试原则与验收顺序；最近一次实际测试的环境、方法、结果和结论。 |
-| `docs/*-plan.md` | 各功能当时与用户确认的方案与验收项（原图分享、批量分享、识别建议、整理页布局、设置页子页）；之后的变化以 `ARCHITECTURE.md` 与 `DECISIONS.md` 为准。 |
-| `design.md` | Hallmark 锁定的界面设计系统，约束主图库、登录页和大图层共享的视觉语言。 |
+| `design.md` | 界面设计约定，约束主图库、登录页和大图层共享的视觉语言。 |
 | `CHANGELOG.md` | 记录各版本完成功能。 |
 | `AGENTS.md` | 约束后续开发、测试、文档和部署工作的项目规则。 |
 | `docs/agents/` | 工程技能（triage、to-tickets 等）读取的配置：issue 位置、分类标签、术语与决策文档的读写规则。 |
@@ -199,5 +204,3 @@
 - `output/`：浏览器截图等测试产物。
 - `web/`：Next.js 静态导出产物（仅 `.gitkeep` 提交）；Go 构建前必须生成。
 - `frontend/node_modules/`、`.next/`、`out/`：安装依赖与构建缓存。
-
-更新时间：2026-12-19 21:30:00 CST（图片服务 v1.0）。

@@ -98,7 +98,7 @@ func main() {
 	}
 
 	go scanner.loop(ctx)
-	go scanner.photos.collectDerivatives(ctx, os.Getenv("BIJIN_GC") != "apply")
+	go scanner.photos.collectDerivatives(ctx)
 	go scanner.photos.learnMissingFormats(ctx)
 	go scanner.photos.recoverRejected(ctx, filepath.Join(cfg.DataDir, "retry-photos.json"))
 

@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func (p *photoProcessor) collectDerivatives(ctx context.Context, dryRun bool) {
+func (p *photoProcessor) collectDerivatives(ctx context.Context) {
 	ticker := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()
 	for {
@@ -16,29 +16,34 @@ func (p *photoProcessor) collectDerivatives(ctx context.Context, dryRun bool) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			n, err := p.thumbs.files.collect(ctx, p.store, now, dryRun)
-			service.add(func(t *serviceTotals) {
-				if !dryRun {
-					t.Collected += int64(n)
-				}
-				if err != nil {
-					t.CollectFailures++
-				}
-			})
-			if err != nil {
-				slog.Warn("derivative GC failed", "removed", n, "error_type", fmt.Sprintf("%T", err))
-			} else {
-				slog.Info("derivative GC", "eligible", n, "dry_run", dryRun)
-			}
-			if err := p.auditDerivatives(ctx, now, dryRun); err != nil {
-				slog.Warn("derivative audit failed", "error_type", fmt.Sprintf("%T", err))
-			}
+			p.cleanDerivatives(ctx, now)
 		}
 	}
 }
 
+// cleanDerivatives is the daily run. It deletes the thumbnails and wallpapers no
+// photo has used for the retention period, then audits one shard of the rest.
+// Originals stay in the object storage and are never touched.
+func (p *photoProcessor) cleanDerivatives(ctx context.Context, now time.Time) {
+	n, err := p.thumbs.files.collect(ctx, p.store, now, false)
+	service.add(func(t *serviceTotals) {
+		t.Collected += int64(n)
+		if err != nil {
+			t.CollectFailures++
+		}
+	})
+	if err != nil {
+		slog.Warn("derivative GC failed", "removed", n, "error_type", fmt.Sprintf("%T", err))
+	} else {
+		slog.Info("derivative GC", "removed", n)
+	}
+	if err := p.auditDerivatives(ctx, now); err != nil {
+		slog.Warn("derivative audit failed", "error_type", fmt.Sprintf("%T", err))
+	}
+}
+
 // Audit a rotating subset rather than putting a full digest read on every hit.
-func (p *photoProcessor) auditDerivatives(ctx context.Context, now time.Time, dryRun bool) error {
+func (p *photoProcessor) auditDerivatives(ctx context.Context, now time.Time) error {
 	shard := fmt.Sprintf("%02x", now.Unix()/86400%256)
 	rows, err := p.store.db.QueryContext(ctx, "SELECT sha256 FROM objects WHERE unreferenced_at IS NULL AND substr(sha256,1,2)=?", shard)
 	if err != nil {
@@ -70,7 +75,7 @@ func (p *photoProcessor) auditDerivatives(ctx context.Context, now time.Time, dr
 		path := files.path(sha)
 		got, err := digestFile(path)
 		bad := err != nil || got != sha
-		if bad && !dryRun && err == nil {
+		if bad && err == nil {
 			// Keep the damaged bytes away from the immutable address.
 			err = os.Remove(path)
 			if err != nil && !os.IsNotExist(err) {
@@ -81,19 +86,17 @@ func (p *photoProcessor) auditDerivatives(ctx context.Context, now time.Time, dr
 		unlock()
 		if bad {
 			invalid++
-			if !dryRun {
-				for _, private := range []bool{false, true} {
-					owners, err := p.store.derivativeOwners(sha, private)
-					if err != nil {
-						return err
-					}
-					for _, owner := range owners {
-						p.repair(owner.ID)
-					}
+			for _, private := range []bool{false, true} {
+				owners, err := p.store.derivativeOwners(sha, private)
+				if err != nil {
+					return err
+				}
+				for _, owner := range owners {
+					p.repair(owner.ID)
 				}
 			}
 		}
 	}
-	slog.Info("derivative audit", "checked", len(hashes), "invalid", invalid, "dry_run", dryRun)
+	slog.Info("derivative audit", "checked", len(hashes), "invalid", invalid)
 	return nil
 }
